@@ -542,6 +542,15 @@ class Kea:
         if (self.active or cfg["follow"]) and os.path.exists(self.cache):
             with open(self.cache, encoding="utf-8") as f:
                 self.hosts = f.read().splitlines()
+        # Har vi navne fra sidst, er en fejl først værd at melde, når den varer ved
+        self.last_ok = time.monotonic() if self.hosts else -1e9
+
+    def due(self):
+        """Hvert 5. minut, men allerede efter et halvt minut, hvis det gik galt."""
+        return self.active and time.monotonic() - self.last > (25 if self.error else 290)
+
+    def lasting_error(self):
+        return self.error if time.monotonic() - self.last_ok > 900 else ""
 
     @property
     def active(self):
@@ -617,7 +626,9 @@ class Kea:
                 log.warning("Kunne ikke hente navne fra OPNsense: %s", error)
             self.error = error
             return False
-        self.error = ""
+        if self.error:
+            log.info("Forbindelsen til OPNsense virker igen")
+        self.error, self.last_ok = "", time.monotonic()
         changed = hosts != self.hosts
         if changed:
             self.hosts = hosts
@@ -1370,7 +1381,7 @@ class Server:
                 task = self.loop.create_task(self.update())
                 self.tasks.add(task)
                 task.add_done_callback(self.tasks.discard)
-            if self.kea.active and time.monotonic() - self.kea.last > 290:
+            if self.kea.due():
                 await self.loop.run_in_executor(None, self.update_names)
             await asyncio.sleep(30)
 
@@ -1504,7 +1515,7 @@ def make_web(server, password):
                 data = server.stats.summary(hours, server.name_of)
                 u = server.unbound
                 data.update(gravity=server.gravity.n, lists=server.gravity.info["lists"],
-                            names=len(server.policy.forward), names_error=server.kea.error,
+                            names=len(server.policy.forward), names_error=server.kea.lasting_error(),
                             sync=server.sync.status(),
                             updated=server.gravity.info["time"], updating=server.updating,
                             paused=max(0, round(server.paused_until - time.time())),

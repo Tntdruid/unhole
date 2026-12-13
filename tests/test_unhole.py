@@ -496,6 +496,24 @@ class KeaTests(Base):
             self.assertTrue(kea.error)
             self.assertEqual(len(kea.hosts), 4)
 
+    def test_short_outage_is_retried_soon_and_not_reported(self):
+        kea = self.kea()
+        good, self.rows = self.rows, {}
+        self.assertTrue(kea.due())
+        kea.refresh()
+        self.assertTrue(kea.lasting_error(), "virkede det aldrig, skal det siges med det samme")
+        self.rows = good
+        kea.refresh()
+        self.rows = {}
+        kea.last -= 100
+        self.assertFalse(kea.due())
+        kea.refresh()
+        self.assertEqual((bool(kea.error), kea.lasting_error()), (True, ""))
+        kea.last -= 30
+        self.assertTrue(kea.due())
+        kea.last_ok -= 1000
+        self.assertTrue(kea.lasting_error())
+
     def test_imported_names_follow_dhcp_and_own_names_win(self):
         self.cfg.data["hosts"] = ["10.0.0.20 nas.lan nas", "10.9.9.9 printer.lan printer", "10.0.0.1 ruter.lan"]
         kea = self.kea()

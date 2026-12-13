@@ -4,14 +4,14 @@
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 
-NET=unhole-test SRV=unhole-test-server SRV2=unhole-test-second CLI=unhole-test-client
+NET=unhole-test SRV=unhole-test-server SRV2=unhole-test-second SLOW=unhole-test-slow CLI=unhole-test-client
 DATA=$(mktemp -d) DATA2=$(mktemp -d)
 S4=172.30.53.2 S6=fd53::2 S6B=fd53::53 C4=172.30.53.3 C6=fd53::3 C6B=fd53::beef
 S6P=2a0f:53::2 C6P=2a0f:53::beef
 failed=0
 
 cleanup() {
-    docker rm -f $SRV $SRV2 $CLI >/dev/null 2>&1
+    docker rm -f $SRV $SRV2 $SLOW $CLI >/dev/null 2>&1
     docker network rm $NET >/dev/null 2>&1
     sudo rm -rf "$DATA" "$DATA2"
 }
@@ -90,6 +90,27 @@ check "Unbound er genstartet"            '^true 1$'             "$(api summary |
 wait_for "Healthcheck er grøn" 90 "docker inspect -f '{{.State.Health.Status}}' $SRV | grep -qx healthy"
 
 echo "      Hukommelse: $(docker stats --no-stream --format '{{.MemUsage}}' $SRV)"
+# Det første opslag på en langsom forbindelse tager flere sekunder, men svaret må ikke gå tabt.
+# Egen container kun med IPv4, så en død IPv6-forbindelse ikke lægges oveni
+docker run -d --name $SLOW --cap-add NET_ADMIN unhole >/dev/null
+sleep 3
+if docker exec $SLOW tc qdisc add dev eth0 root netem delay 400ms 2>/dev/null; then
+    check "Langsomt opslag får svar"     '^rcode 0 svar [1-9]'  "$(docker exec -i $SLOW python3 - 2>&1 <<'EOF'
+import socket, struct, sys
+sys.path.insert(0, "/app")
+import unhole
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(12)
+s.sendto(struct.pack("!6H", 7, 0x100, 1, 0, 0, 0) + unhole.write_name("iana.org") + b"\0\1\0\1", ("127.0.0.1", 53))
+r = s.recv(4096)
+print("rcode", r[3] & 15, "svar", r[7])
+EOF
+)"
+else
+    echo "--    Langsomt opslag: sprunget over, netem findes ikke her"
+fi
+docker rm -f $SLOW >/dev/null
+
 # Server nummer to, som følger den første
 T4=172.30.53.4
 check "Nummer to får adgang"             'Det virker: [0-9]+ lister og 1 regler' \
