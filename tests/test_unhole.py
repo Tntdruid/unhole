@@ -249,6 +249,33 @@ class NeighbourTests(unittest.TestCase):
         self.assertEqual(n.name("fe80::8cbf", {"10.10.1.19": "pc.lan"}), "pc.lan")
         self.assertIsNone(n.name("fe80::1", {"10.10.1.19": "pc.lan"}))
 
+    def test_networks(self):
+        n = unhole.Neighbours()
+        n.networks = n.parse_networks("1: lo    inet 127.0.0.1/8 scope host lo\n"
+                                      "2: ens18    inet 10.10.1.4/24 brd 10.10.1.255 scope global ens18\n"
+                                      "2: ens18    inet6 2001:db8:1::4/64 scope global dynamic\n")
+        self.assertTrue(n.on_link("10.10.1.9") and n.on_link("2001:db8:1::beef") and n.on_link("fe80::1"))
+        self.assertFalse(n.on_link("2001:db8:2::1") or n.on_link("127.0.0.1") or n.on_link("10.10.2.1"))
+
+    @aio
+    async def test_new_address_is_learned_once(self):
+        """En ny IPv6-adresse skal kendes allerede ved første opslag, også når der kommer flere på én gang."""
+        n, state, probes = unhole.Neighbours(), {"neigh": ""}, []
+        n.read = lambda: state["neigh"]
+        n.read_networks = lambda: "2: e inet6 2001:db8::4/64 scope global"
+
+        def probe(ip, scope):
+            probes.append((ip, scope))
+            if ip.endswith("5"):
+                state["neigh"] = "2001:db8::5 dev e lladdr %s REACHABLE" % PC
+        n.probe = probe
+        await asyncio.gather(*(n.learn("2001:db8::5", 2) for _ in range(5)))
+        self.assertEqual((n.mac("2001:db8::5"), probes), (PC, [("2001:db8::5", 2)]))
+        await n.learn("2001:db8::6")
+        await n.learn("2001:db8::6")
+        await n.learn("2a00::1")
+        self.assertEqual(len(probes), 2, "ukendte prøves højst én gang i minuttet, fremmede net slet ikke")
+
 
 class ServerTests(Base):
     config = {"domains": [{"domain": "ads.example", "action": "deny"}, {"domain": "tracker.example", "action": "deny"}],
@@ -263,7 +290,8 @@ class ServerTests(Base):
         self.stats = unhole.Stats(os.path.join(self.tmp.name, "stats.db"), 7)
         self.addCleanup(self.stats.stop)
         neighbours = unhole.Neighbours()
-        neighbours.read = lambda: ""
+        neighbours.read = neighbours.read_networks = lambda: ""
+        neighbours.probe = lambda ip, scope: None
         neighbours.table = {"10.10.1.19": PC, "2001:db8::1": PC, "2001:db8::2": TV}
         self.s = unhole.Server(self.cfg, self.stats, unhole.Upstream("127.0.0.1", self.up_port, 2), neighbours)
         await self.s.start(self.port, ("127.0.0.1",))

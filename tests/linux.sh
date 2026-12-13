@@ -7,6 +7,7 @@ cd "$(dirname "$0")/.." || exit 1
 NET=unhole-test SRV=unhole-test-server CLI=unhole-test-client
 DATA=$(mktemp -d)
 S4=172.30.53.2 S6=fd53::2 S6B=fd53::53 C4=172.30.53.3 C6=fd53::3 C6B=fd53::beef
+S6P=2a0f:53::2 C6P=2a0f:53::beef
 failed=0
 
 cleanup() {
@@ -46,6 +47,8 @@ docker run -d --name $CLI --network $NET --ip $C4 --ip6 $C6 --cap-add NET_ADMIN 
 docker exec $CLI apk add --no-cache -q bind-tools curl iproute2 || exit 1
 docker exec $SRV ip -6 addr add $S6B/64 dev eth0 nodad
 docker exec $CLI ip -6 addr add $C6B/64 dev eth0 nodad
+docker exec $SRV ip -6 addr add $S6P/64 dev eth0 nodad
+docker exec $CLI ip -6 addr add $C6P/64 dev eth0 nodad
 
 wait_for "Unbound svarer" 60 "ask @$S4 example.com A +short | grep -qE '^[0-9.]+\$'"
 
@@ -65,18 +68,21 @@ check "Blokeret AAAA"                    '^::$'                 "$(ask @$S6 www.
 check "Lokalt navn"                      "^$C4\$"               "$(ask @$S4 klient.lan A +short)"
 check "Baglæns opslag på IPv6 via MAC"   '^klient\.lan\.$'      "$(ask @$S4 -x $C6B +short)"
 
+# En offentlig IPv6-adresse på eget net, som serveren aldrig har hørt fra før
+check "Ny offentlig IPv6-adresse får svar" '^[0-9.]+$'         "$(ask @$S6P -b $C6P iana.org A +short)"
 ask @$S6 -b $C6B iana.org A +short >/dev/null
 sleep 4
 summary=$(api "summary")
-check "Fire adresser er én klient"       '^1 klient\.lan [4-9]$' \
+check "Alle adresser er én klient"       '^1 klient\.lan [5-9]$' \
     "$(jq -r '"\(.clients | length) \(.clients[0].name) \(.clients[0].ips | length)"' <<<"$summary")"
 check "Unbound kører"                    '^true 0$'             "$(jq -r '"\(.unbound.running) \(.unbound.restarts)"' <<<"$summary")"
 
 wait_for "Listerne hentes af sig selv" 120 "api summary | jq -e '.gravity > 10000'"
 check "Domæne fra listen er blokeret"    '^0\.0\.0\.0$'         "$(ask @$S4 doubleclick.net A +short)"
 
+# Som en almindelig klient, der spørger igen efter 5 sekunder
 docker exec $SRV pkill -9 unbound
-check "Opslag lige efter Unbound dør"    '^[0-9.]+$'            "$(ask @$S4 ietf.org A +short)"
+check "Opslag lige efter Unbound dør"    '^[0-9.]+$'            "$(ask @$S4 ietf.org A +short +time=5 +tries=3)"
 sleep 3
 check "Unbound er genstartet"            '^true 1$'             "$(api summary | jq -r '"\(.unbound.running) \(.unbound.restarts)"')"
 wait_for "Healthcheck er grøn" 90 "docker inspect -f '{{.State.Health.Status}}' $SRV | grep -qx healthy"

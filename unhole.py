@@ -516,8 +516,10 @@ class Neighbours:
 
     def __init__(self):
         self.table = {}
+        self.networks = []
         self.last = -1e9
         self.job = None
+        self.learning, self.tried = {}, {}
 
     @staticmethod
     def parse(text):
@@ -528,11 +530,34 @@ class Neighbours:
                 out[clean_ip(m.group(1))] = m.group(2).lower()
         return out
 
-    def read(self):
+    @staticmethod
+    def parse_networks(text):
+        """De net, maskinen selv er på, ud fra "ip -o addr show"."""
+        nets = set()
+        for word in re.findall(r"\binet6? (\S+)", text):
+            try:
+                net = ipaddress.ip_interface(word).network
+            except ValueError:
+                continue
+            if not net.is_loopback:
+                nets.add(net)
+        return list(nets)
+
+    def run(self, *args):
         try:
-            return subprocess.run(["ip", "neigh", "show"], capture_output=True, text=True, timeout=3).stdout
+            return subprocess.run(["ip", *args], capture_output=True, text=True, timeout=3).stdout
         except (OSError, subprocess.SubprocessError):
             return ""
+
+    def read(self):
+        return self.run("neigh", "show")
+
+    def read_networks(self):
+        return self.run("-o", "addr", "show")
+
+    def on_link(self, ip):
+        addr = ipaddress.ip_address(ip)
+        return addr.is_link_local or any(addr.version == n.version and addr in n for n in self.networks)
 
     async def refresh(self, min_age):
         # Kommer flere forespørgsler fra en ny enhed på én gang, venter de alle på samme opslag
@@ -543,12 +568,57 @@ class Neighbours:
 
     async def _refresh(self):
         try:
-            found = await asyncio.get_running_loop().run_in_executor(None, self.read)
-            self.table.update(self.parse(found))
+            loop = asyncio.get_running_loop()
+            networks = self.parse_networks(await loop.run_in_executor(None, self.read_networks))
+            self.networks = networks or self.networks
+            self.table.update(self.parse(await loop.run_in_executor(None, self.read)))
             while len(self.table) > 20000:
                 self.table.pop(next(iter(self.table)))
         finally:
             self.last, self.job = time.monotonic(), None
+
+    async def learn(self, ip, scope=0):
+        """Find MAC-adressen på en ny adresse, før den første forespørgsel besvares.
+
+        Linux kender den først, når vi selv har sendt noget til adressen. Uden det ville en enhed, der lige har
+        skiftet IPv6-adresse, ligne en ny klient og få de forkerte grupper.
+        """
+        if ip in self.table or time.monotonic() - self.tried.get(ip, -1e9) < 60:
+            return
+        job = self.learning.get(ip)
+        if job is None:
+            if len(self.learning) >= 50:
+                return
+            job = self.learning[ip] = asyncio.ensure_future(self._learn(ip, scope))
+        await asyncio.shield(job)
+
+    async def _learn(self, ip, scope):
+        try:
+            await self.refresh(1)
+            if ip in self.table or not self.on_link(ip):
+                return
+            self.probe(ip, scope)
+            for delay in (0.01, 0.05, 0.2):
+                await asyncio.sleep(delay)
+                await self.refresh(0)
+                if ip in self.table:
+                    return
+        finally:
+            if len(self.tried) > 5000:
+                self.tried.clear()
+            self.tried[ip] = time.monotonic()
+            del self.learning[ip]
+
+    @staticmethod
+    def probe(ip, scope):
+        """En tom pakke til discard-porten får Linux til at spørge efter MAC-adressen."""
+        v6 = ":" in ip
+        try:
+            with socket.socket(socket.AF_INET6 if v6 else socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.setblocking(False)
+                s.sendto(b"", (ip, 9, 0, scope) if v6 else (ip, 9))
+        except OSError:
+            pass
 
     def mac(self, ip):
         return self.table.get(ip)
@@ -745,7 +815,7 @@ class Unbound:
         self.conf, self.restarts, self.proc, self.since = conf, 0, None, 0
 
     async def run(self):
-        delay = 1
+        delay = 0.1
         while True:
             started = time.monotonic()
             try:
@@ -758,8 +828,11 @@ class Unbound:
                 log.error("Kunne ikke starte Unbound: %s", e)
             self.proc = None
             self.restarts += 1
-            delay = 1 if time.monotonic() - started > 60 else min(delay * 2, 30)
+            # Med det samme første gang, men længere pauser, hvis den bliver ved med at stoppe
+            if time.monotonic() - started > 60:
+                delay = 0.1
             await asyncio.sleep(delay)
+            delay = min(delay * 4, 30)
 
     async def stop(self):
         if self.proc:
@@ -867,17 +940,17 @@ class Server:
     def may_ask(self, ip, mac):
         """Svar kun eget netværk, så serveren ikke kan misbruges udefra."""
         addr = ipaddress.ip_address(ip)
-        return bool(mac) or addr.is_private or addr.is_link_local or addr.is_loopback or any(
+        return bool(mac) or addr.is_private or addr.is_loopback or self.neighbours.on_link(ip) or any(
             addr.version == n.version and addr in n for n in self.allow_from)
 
-    async def answer(self, buf, ip, tcp):
+    async def answer(self, buf, ip, tcp, scope=0):
         """Svaret på én forespørgsel, eller None hvis den skal ignoreres."""
         start = time.perf_counter()
         ip = clean_ip(ip)
         if len(buf) < 12 or buf[2] & 0x80:
             return None
         if self.neighbours.mac(ip) is None and not ipaddress.ip_address(ip).is_loopback:
-            await self.neighbours.refresh(1)
+            await self.neighbours.learn(ip, scope)
         mac = self.neighbours.mac(ip)
         if not self.may_ask(ip, mac):
             return None
@@ -924,7 +997,7 @@ class Server:
             return
         async def work():
             try:
-                reply = await self.answer(data, addr[0], False)
+                reply = await self.answer(data, addr[0], False, addr[3] if len(addr) == 4 else 0)
                 if reply:
                     send(reply)
             except Exception:
@@ -938,11 +1011,12 @@ class Server:
             writer.close()
             return
         self.tcp_clients += 1
+        peer = writer.get_extra_info("peername")
         try:
             while True:
                 size = struct.unpack("!H", await asyncio.wait_for(reader.readexactly(2), 30))[0]
                 data = await asyncio.wait_for(reader.readexactly(size), 10)
-                reply = await self.answer(data, writer.get_extra_info("peername")[0], True)
+                reply = await self.answer(data, peer[0], True, peer[3] if len(peer) == 4 else 0)
                 if not reply:
                     break
                 writer.write(struct.pack("!H", len(reply)) + reply)
