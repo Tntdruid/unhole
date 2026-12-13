@@ -75,6 +75,7 @@ sleep 4
 summary=$(api "summary")
 check "Alle adresser er én klient"       '^1 klient\.lan [5-9]$' \
     "$(jq -r '"\(.clients | length) \(.clients[0].name) \(.clients[0].ips | length)"' <<<"$summary")"
+jq -r '.clients[] | "      \(.client) \(.name): \(.ips | join(", "))"' <<<"$summary"
 check "Unbound kører"                    '^true 0$'             "$(jq -r '"\(.unbound.running) \(.unbound.restarts)"' <<<"$summary")"
 
 wait_for "Listerne hentes af sig selv" 120 "api summary | jq -e '.gravity > 10000'"
