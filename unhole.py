@@ -8,6 +8,7 @@ Unbound, det selv starter og holder i live, og viser statistik på en webside.
   unhole.py --import-pihole URL  hent lister, regler, grupper, klienter og lokale navne fra en Pi-hole v6
   unhole.py --setup-opnsense URL DOMÆNE
                                  hent lokale navne fra Kea DHCP på OPNsense hvert 5. minut
+  unhole.py --follow URL         følg en anden unhole, så de to har samme regler
   unhole.py --update             hent listerne igen og byg blokeringsfilen
 
 Kræver kun Python 3.10+ og Unbound.
@@ -61,6 +62,7 @@ DEFAULTS = {
     "clients": {},
     "hosts": [],
     "cnames": [],
+    "follow": "",
     "opnsense": {"url": "", "domain": "", "leases": True, "ca_cert": ""},
 }
 
@@ -314,6 +316,11 @@ def download(url, cache_base, timeout=60, limit=300 << 20):
     return old, error + (", bruger den gamle" if old is not None else "")
 
 
+def lists_id(cfg):
+    """Ændres, når listerne eller grupperne ændres, så blokeringsfilen skal bygges igen."""
+    return hashlib.sha256(json.dumps([cfg["lists"], cfg["groups"]], sort_keys=True).encode()).hexdigest()
+
+
 def build_gravity(cfg):
     """Henter alle lister og skriver gravity.bin: sorterede 8-byte-nøgler plus et gruppe-indeks pr. nøgle.
 
@@ -346,7 +353,7 @@ def build_gravity(cfg):
     masks = sorted(set(found.values()))
     index = {m: i for i, m in enumerate(masks)}
     refs = array.array("H", (index[found[k]] for k in keys))
-    head = json.dumps({"n": len(keys), "masks": masks, "time": int(time.time()), "lists": report,
+    head = json.dumps({"n": len(keys), "masks": masks, "time": int(time.time()), "lists": report, "id": lists_id(cfg),
                        "order": sys.byteorder}).encode()
     head += b" " * (-(len(head) + 8) % 8)
     write_atomic(os.path.join(cfg.dir, "gravity.bin"),
@@ -532,13 +539,13 @@ class Kea:
         self.key_file = os.path.join(cfg.dir, "opnsense.key")
         self.cache = os.path.join(cfg.dir, "opnsense.hosts")
         self.hosts, self.error, self.last = [], "", -1e9
-        if self.active and os.path.exists(self.cache):
+        if (self.active or cfg["follow"]) and os.path.exists(self.cache):
             with open(self.cache, encoding="utf-8") as f:
                 self.hosts = f.read().splitlines()
 
     @property
     def active(self):
-        return bool(self.cfg["opnsense"].get("url"))
+        return bool(self.cfg["opnsense"].get("url")) and not self.cfg["follow"]
 
     def credentials(self):
         """key=... og secret=... på hver sin linje, som i den fil OPNsense selv giver dig."""
@@ -644,6 +651,155 @@ def setup_opnsense(cfg, url, domain):
     with os.fdopen(os.open(kea.key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
         f.write("key=%s\nsecret=%s\n" % (key, secret))
     print("Det virker: %d navne. Genstart unhole for at tage det i brug." % len(kea.hosts))
+
+
+# --- Flere servere ----------------------------------------------------------
+
+SYNC_FIELDS = ("groups", "lists", "domains", "clients", "hosts", "cnames")
+
+
+def signature(key, *parts):
+    mac = hmac.new(key.encode(), digestmod="sha256")
+    for part in parts:
+        part = part if isinstance(part, bytes) else str(part).encode()
+        mac.update(struct.pack("!Q", len(part)) + part)
+    return mac.hexdigest()
+
+
+class Sync:
+    """To unhole-servere med samme regler.
+
+    Den ene er hovedserver, den anden henter alt derfra. Alle kald og svar er signeret med en fælles nøgle, som aldrig
+    selv sendes, så ingen på netværket kan rette i dem eller sende dem igen.
+    """
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.key_file = os.path.join(cfg.dir, "sync.key")
+        self.error, self.last_ok = "", 0.0
+        self.followers, self.nonces = {}, {}
+        self.lock = threading.Lock()
+
+    @property
+    def url(self):
+        return self.cfg["follow"]
+
+    def key(self):
+        if not self.url:
+            return load_secret(self.key_file)
+        with open(self.key_file, encoding="utf-8") as f:
+            return f.read().strip()
+
+    def call(self, path, body=None):
+        """Til hovedserveren. Giver svaret som JSON eller en ValueError/OSError."""
+        data = json.dumps(body).encode() if body is not None else b""
+        method, now, nonce, key = "POST" if data else "GET", str(int(time.time())), secrets.token_hex(16), self.key()
+        request = urllib.request.Request(self.url + path, data=data or None, method=method, headers={
+            "User-Agent": "unhole", "Content-Type": "application/json",
+            "X-Unhole-Sync": ":".join((now, nonce, signature(key, method, path, now, nonce, data)))})
+        # Aldrig via en proxy: serveren er på samme netværk
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            reply = opener.open(request, timeout=10)
+        except urllib.error.HTTPError as e:
+            reply = e
+        with reply:
+            raw, status, signed = reply.read(50 << 20), reply.status, reply.headers.get("X-Unhole-Signature", "")
+        if not hmac.compare_digest(signed, signature(key, nonce, status, raw)):
+            raise ValueError("forkert nøgle, eller urene på de to servere er uenige")
+        answer = json.loads(raw)
+        if status != 200:
+            raise ValueError(answer.get("error", "HTTP %d" % status))
+        return answer
+
+    def verify(self, header, method, path, body, ip):
+        """Nonce fra et gyldigt kald, ellers None."""
+        try:
+            stamp, nonce, signed = header.split(":")
+            fresh = abs(time.time() - int(stamp)) <= 120
+        except ValueError:
+            return None
+        if not fresh or not hmac.compare_digest(signed.encode(), signature(self.key(), method, path, stamp, nonce, body).encode()):
+            return None
+        with self.lock:
+            now = time.time()
+            self.nonces = {n: t for n, t in self.nonces.items() if now - t < 300}
+            if nonce in self.nonces:
+                return None
+            self.nonces[nonce] = now
+            self.followers[ip] = now
+        return nonce
+
+    def export(self, server):
+        with self.cfg.lock:
+            out = {k: self.cfg[k] for k in SYNC_FIELDS}
+            return {"config": json.loads(json.dumps(out)), "dhcp": list(server.kea.hosts),
+                    "paused": max(0.0, server.paused_until - time.time())}
+
+    def check(self, new):
+        """Sig nej til noget, der ville ødelægge denne server."""
+        config = new["config"]
+        if set(config) != set(SYNC_FIELDS) or not config["groups"]:
+            raise ValueError("ukendt svar - kør samme version på begge servere")
+        if (self.cfg["domains"] and not config["domains"]) or (self.cfg["lists"] and not config["lists"]):
+            raise ValueError("hovedserveren er tom - beholder de gamle regler")
+        Policy(config, Gravity(""), new["dhcp"])
+
+    def pull(self, server):
+        """Henter alt fra hovedserveren. Ved fejl kører denne videre med det, den har."""
+        try:
+            new = self.call("/api/sync")
+            self.check(new)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            error = str(getattr(e, "reason", "") or e) or type(e).__name__
+            if error != self.error:
+                log.warning("Kunne ikke hente fra %s: %s", self.url, error)
+            self.error = error
+            return False
+        if self.error:
+            log.info("Forbindelsen til %s virker igen", self.url)
+        self.error, self.last_ok = "", time.time()
+        server.paused_until = time.time() + new["paused"] if new["paused"] > 0 else 0.0
+        with self.cfg.lock:
+            changed = any(self.cfg[k] != v for k, v in new["config"].items())
+            if changed:
+                self.cfg.data.update(new["config"])
+                self.cfg.save()
+            if server.kea.hosts != new["dhcp"]:
+                server.kea.hosts, changed = new["dhcp"], True
+                write_atomic(server.kea.cache, "\n".join(new["dhcp"]).encode("utf-8"))
+        if changed:
+            log.info("Nye regler eller navne hentet fra %s", self.url)
+            server.reload()
+        return True
+
+    def status(self):
+        now = time.time()
+        return {"follow": self.url, "error": self.error,
+                "followers": [{"ip": ip, "age": round(now - t)} for ip, t in list(self.followers.items())]}
+
+
+def setup_follow(cfg, url):
+    """Spørger efter hovedserverens nøgle, prøver den og gemmer den."""
+    url = url.rstrip("/")
+    if not url.startswith(("http://", "https://")):
+        raise SystemExit("Adressen skal begynde med http://")
+    key = getpass.getpass("Nøgle fra data/sync.key på hovedserveren (vises ikke): ").strip()
+    cfg.data["follow"] = url
+    sync = Sync(cfg)
+    sync.key = lambda: key
+    try:
+        new = sync.call("/api/sync")
+        Policy(new["config"], Gravity(""), new["dhcp"])
+    except (OSError, ValueError, KeyError) as e:
+        raise SystemExit("Det virkede ikke, og intet er gemt: %s" % e)
+    if os.path.exists(sync.key_file):
+        os.remove(sync.key_file)
+    load_secret(sync.key_file, key)
+    cfg.data.update(new["config"])
+    cfg.save()
+    print("Det virker: %d lister og %d regler. Start unhole for at tage det i brug."
+          % (len(new["config"]["lists"]), len(new["config"]["domains"])))
 
 
 # --- Klienter ---------------------------------------------------------------
@@ -1049,10 +1205,12 @@ class Server:
         self.unbound = None
         self.paused_until = 0.0
         self.updating = False
+        self.tried, self.tried_id = -1e9, None
         self.tasks, self.sockets, self.tcp, self.tcp_clients = set(), [], [], 0
         self.loop = None
         self.gravity = Gravity(os.path.join(cfg.dir, "gravity.bin"))
         self.kea = Kea(cfg)
+        self.sync = Sync(cfg)
         self.reload()
 
     def reload(self, gravity=False):
@@ -1204,9 +1362,11 @@ class Server:
             now = datetime.datetime.now()
             age = time.time() - self.gravity.info["time"]
             # Missede vi natten, hentes listerne ved først givne lejlighed. Efter en fejl ventes en time
-            if (age > 36 * 3600 or (now.hour == self.cfg["update_hour"] and age > 7200)) and \
-                    time.monotonic() - getattr(self, "tried", -1e9) > 3600:
-                self.tried = time.monotonic()
+            wanted = lists_id(self.cfg)
+            changed = self.gravity.info.get("id") != wanted
+            due = changed or age > 36 * 3600 or (now.hour == self.cfg["update_hour"] and age > 7200)
+            if due and (self.tried_id != wanted or time.monotonic() - self.tried > 3600) and not self.updating:
+                self.tried, self.tried_id = time.monotonic(), wanted
                 task = self.loop.create_task(self.update())
                 self.tasks.add(task)
                 task.add_done_callback(self.tasks.discard)
@@ -1214,24 +1374,35 @@ class Server:
                 await self.loop.run_in_executor(None, self.update_names)
             await asyncio.sleep(30)
 
+    async def follow(self):
+        while True:
+            if self.sync.url:
+                await self.loop.run_in_executor(None, self.sync.pull, self)
+            await asyncio.sleep(10)
+
 
 # --- Webside ----------------------------------------------------------------
 
-def load_password(cfg):
-    password = os.environ.get("UNHOLE_PASSWORD")
-    if password:
-        return password
-    path = os.path.join(cfg.dir, "password")
+def load_secret(path, value=None):
+    """Læser en hemmelighed, og laver den første gang."""
     if not os.path.exists(path):
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w") as f:
-            f.write(secrets.token_urlsafe(12))
-        log.info("Adgangskoden til websiden ligger i %s", path)
+        try:
+            with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+                f.write(value or secrets.token_urlsafe(24))
+        except FileExistsError:
+            pass
     with open(path, encoding="utf-8") as f:
-        password = f.read().strip()
-    if not password:
-        raise SystemExit("%s er tom - slet filen, så laves en ny adgangskode" % path)
-    return password
+        secret = f.read().strip()
+    if not secret:
+        raise SystemExit("%s er tom - slet filen, så laves en ny" % path)
+    return secret
+
+
+def load_password(cfg):
+    path = os.path.join(cfg.dir, "password")
+    if not os.environ.get("UNHOLE_PASSWORD"):
+        log.info("Adgangskoden til websiden ligger i %s", path)
+    return os.environ.get("UNHOLE_PASSWORD") or load_secret(path, secrets.token_urlsafe(12))
 
 
 def rule_name(rule):
@@ -1276,6 +1447,7 @@ def remove_rule(server, domain, action, kind):
 def make_web(server, password):
     class Handler(BaseHTTPRequestHandler):
         timeout = 30
+        nonce = None
 
         def log_message(self, *args):
             pass
@@ -1287,8 +1459,16 @@ def make_web(server, password):
             for k, v in (("Content-Type", ctype), ("Content-Length", str(len(body))), ("Cache-Control", "no-store"),
                          ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"), *extra):
                 self.send_header(k, v)
+            if self.nonce:
+                self.send_header("X-Unhole-Signature", signature(server.sync.key(), self.nonce, code, body))
             self.end_headers()
             self.wfile.write(body)
+
+        def from_server(self, body=b""):
+            """Er kaldet signeret af en anden unhole?"""
+            self.nonce = server.sync.verify(self.headers.get("X-Unhole-Sync", ""), self.command, self.path, body,
+                                            clean_ip(self.client_address[0]))
+            return self.nonce is not None
 
         def allowed(self):
             kind, _, value = self.headers.get("Authorization", "").partition(" ")
@@ -1304,6 +1484,14 @@ def make_web(server, password):
             return False
 
         def do_GET(self):
+            if self.path == "/api/sync":
+                if not self.from_server():
+                    self.send(401, {"error": "Ugyldig signatur"})
+                elif server.sync.url:
+                    self.send(409, {"error": "den følger selv en anden server"})
+                else:
+                    self.send(200, server.sync.export(server))
+                return
             if not self.allowed():
                 return
             url = urllib.parse.urlsplit(self.path)
@@ -1317,6 +1505,7 @@ def make_web(server, password):
                 u = server.unbound
                 data.update(gravity=server.gravity.n, lists=server.gravity.info["lists"],
                             names=len(server.policy.forward), names_error=server.kea.error,
+                            sync=server.sync.status(),
                             updated=server.gravity.info["time"], updating=server.updating,
                             paused=max(0, round(server.paused_until - time.time())),
                             unbound={"running": bool(u and u.proc), "restarts": u.restarts if u else 0})
@@ -1330,16 +1519,31 @@ def make_web(server, password):
                 self.send(404, {"error": "Findes ikke"})
 
         def do_POST(self):
-            if not self.allowed():
-                return
-            # Headeren kan ikke sættes af fremmede sider uden CORS, så de kan ikke sende kommandoer i dit navn
-            if self.headers.get("X-Unhole") != "1":
-                self.send(403, {"error": "Mangler X-Unhole"})
-                return
             try:
                 size = int(self.headers.get("Content-Length", 0))
-                body = json.loads(self.rfile.read(size) or b"{}") if 0 <= size < 10000 else None
-                result = self.run_command(body)
+            except ValueError:
+                size = -1
+            if not 0 <= size < 10000:
+                self.send(413, {"error": "For stor"})
+                return
+            raw = self.rfile.read(size)
+            if self.headers.get("X-Unhole-Sync"):
+                if not self.from_server(raw):
+                    self.send(401, {"error": "Ugyldig signatur"})
+                    return
+            else:
+                if not self.allowed():
+                    return
+                # Headeren kan ikke sættes af fremmede sider uden CORS, så de kan ikke sende kommandoer i dit navn
+                if self.headers.get("X-Unhole") != "1":
+                    self.send(403, {"error": "Mangler X-Unhole"})
+                    return
+            try:
+                body = json.loads(raw or b"{}")
+                result = self.forward(body) if server.sync.url else self.run_command(body)
+            except OSError as e:
+                self.send(502, {"error": "Hovedserveren svarer ikke: %s" % getattr(e, "reason", e)})
+                return
             except (ValueError, KeyError, TypeError, AttributeError) as e:
                 self.send(400, {"error": str(e)})
                 return
@@ -1347,6 +1551,21 @@ def make_web(server, password):
                 self.send(404, {"error": "Findes ikke"})
             else:
                 self.send(200, {"ok": True, **(result if isinstance(result, dict) else {})})
+
+        def forward(self, body):
+            """Ændringer hører til på hovedserveren. Send dem derhen, og hent resultatet med det samme."""
+            if self.nonce:
+                raise ValueError("denne server følger selv en anden")
+            if self.path == "/api/update":
+                return self.run_command(body)
+            try:
+                answer = server.sync.call(self.path, body)
+            except OSError:
+                if self.path == "/api/pause":
+                    return self.run_command(body)   # pause skal virke, også når hovedserveren er nede
+                raise
+            server.sync.pull(server)
+            return answer
 
         def run_command(self, body):
             if self.path == "/api/pause":
@@ -1419,6 +1638,7 @@ async def serve(cfg, conf):
     stats = Stats(os.path.join(cfg.dir, "stats.db"), cfg["retention_days"])
     server = Server(cfg, stats, Upstream("127.0.0.1", cfg["upstream_port"]))
     server.unbound = Unbound(conf)
+    server.sync.key()   # laver nøglen første gang, så den er klar til den næste server
     await server.start(cfg["dns_port"])
     web = ThreadingHTTPServer(("", cfg["web_port"]), make_web(server, load_password(cfg)))
     web.daemon_threads = True
@@ -1429,6 +1649,7 @@ async def serve(cfg, conf):
     for sig in (signal.SIGTERM, signal.SIGINT):
         server.loop.add_signal_handler(sig, stop.set)
     jobs = [asyncio.create_task(server.unbound.run()), asyncio.create_task(server.housekeeping()),
+            asyncio.create_task(server.follow()),
             asyncio.create_task(stop.wait())]
     # Dør en af opgaverne uventet, stopper vi, så Docker kan starte forfra
     done, _ = await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
@@ -1448,6 +1669,7 @@ def main():
     p.add_argument("--unbound-conf", default=os.path.join(HERE, "unbound.conf"))
     p.add_argument("--import-pihole", metavar="URL", help="adgangskode, hvis der er en, i PIHOLE_PASSWORD")
     p.add_argument("--setup-opnsense", nargs=2, metavar=("URL", "DOMÆNE"), help="spørger efter API-nøglen")
+    p.add_argument("--follow", metavar="URL", help="spørger efter nøglen i data/sync.key på den server, der skal følges")
     p.add_argument("--update", action="store_true")
     args = p.parse_args()
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
@@ -1456,6 +1678,8 @@ def main():
         import_pihole(cfg, args.import_pihole, os.environ.get("PIHOLE_PASSWORD"))
     elif args.setup_opnsense:
         setup_opnsense(cfg, *args.setup_opnsense)
+    elif args.follow:
+        setup_follow(cfg, args.follow)
     elif args.update:
         sys.exit(0 if build_gravity(cfg) else 1)
     else:

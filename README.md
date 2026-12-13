@@ -65,6 +65,24 @@ OPNsense et selvsigneret, så læg det i `data/` og skriv filnavnet i `ca_cert` 
 
 Navne i `hosts` vinder over navne fra DHCP. Svarer OPNsense ikke, bruges de sidst hentede navne.
 
+## To servere
+
+Med to servere har netværket stadig DNS, når den ene er nede. Nummer to henter regler, lister, grupper, klienter, lokale
+navne og pause fra den første (hovedserveren) hvert 10. sekund. Ret bare på den af websiderne, du har åben: nummer to
+sender ændringen videre til hovedserveren. Er hovedserveren nede, kører nummer to videre med det, den sidst hentede.
+
+Vis nøglen på hovedserveren med `cat data/sync.key`, og kør så på nummer to, før den startes:
+
+```bash
+docker compose build
+docker compose run --rm unhole --follow http://<hovedserveren>:8080
+docker compose up -d
+```
+
+Kald mellem serverne er signeret med nøglen, men ikke krypteret. Urene må højst være to minutter fra hinanden.
+Hver server har sin egen adgangskode og statistik. Skal nummer to være hovedserver, så tøm `follow` i dens
+`data/config.json`, kør `--setup-opnsense` på den, hvis du bruger det, og genstart.
+
 ## Indstillinger
 
 Alt ligger i `data/config.json`. Genstart efter ændringer.
@@ -83,11 +101,11 @@ Alt ligger i `data/config.json`. Genstart efter ændringer.
 
 ## Det kan den ikke
 
-DHCP, redigering af lister og grupper på websiden (regler for domæner kan godt redigeres), flere servere i synk og Pi-holes `;querytype=`-regler.
+Samlet statistik for flere servere, DHCP, redigering af lister og grupper på websiden (regler for domæner kan godt redigeres) og Pi-holes `;querytype=`-regler.
 
 ## Test
 
 ```bash
 python3 tests/test_unhole.py   # kræver kun Python
-bash tests/linux.sh            # bygger billedet og tester mod rigtig Unbound, kræver docker og jq
+bash tests/linux.sh            # bygger billedet og tester mod rigtig Unbound, kræver docker
 ```

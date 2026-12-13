@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
 # Tester Docker-billedet på et rigtigt Linux-netværk med rigtig Unbound.
-# Kræver docker, jq og internetadgang. Laver sit eget netværk og rydder op bagefter.
+# Kræver docker og internetadgang. Laver sit eget netværk og rydder op bagefter.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 
-NET=unhole-test SRV=unhole-test-server CLI=unhole-test-client
-DATA=$(mktemp -d)
+NET=unhole-test SRV=unhole-test-server SRV2=unhole-test-second CLI=unhole-test-client
+DATA=$(mktemp -d) DATA2=$(mktemp -d)
 S4=172.30.53.2 S6=fd53::2 S6B=fd53::53 C4=172.30.53.3 C6=fd53::3 C6B=fd53::beef
 S6P=2a0f:53::2 C6P=2a0f:53::beef
 failed=0
 
 cleanup() {
-    docker rm -f $SRV $CLI >/dev/null 2>&1
+    docker rm -f $SRV $SRV2 $CLI >/dev/null 2>&1
     docker network rm $NET >/dev/null 2>&1
-    sudo rm -rf "$DATA"
+    sudo rm -rf "$DATA" "$DATA2"
 }
 trap cleanup EXIT
 
@@ -25,6 +25,7 @@ check() {   # beskrivelse, forventet (regex), faktisk
         failed=1
     fi
 }
+jq() { docker exec -i $CLI jq "$@"; }
 ask() { docker exec $CLI dig +time=10 +tries=1 "$@" 2>&1; }
 api() { docker exec $CLI curl -fsS -u x:test "http://$S4:8080/api/$1"; }
 wait_for() {    # beskrivelse, sekunder, kommando
@@ -44,7 +45,7 @@ EOF
 docker run -d --name $SRV --network $NET --ip $S4 --ip6 $S6 --cap-add NET_ADMIN \
     -e UNHOLE_PASSWORD=test -v "$DATA:/data" unhole >/dev/null || exit 1
 docker run -d --name $CLI --network $NET --ip $C4 --ip6 $C6 --cap-add NET_ADMIN alpine:3 sleep 3600 >/dev/null || exit 1
-docker exec $CLI apk add --no-cache -q bind-tools curl iproute2 || exit 1
+docker exec $CLI apk add --no-cache -q bind-tools curl iproute2 jq || exit 1
 docker exec $SRV ip -6 addr add $S6B/64 dev eth0 nodad
 docker exec $CLI ip -6 addr add $C6B/64 dev eth0 nodad
 docker exec $SRV ip -6 addr add $S6P/64 dev eth0 nodad
@@ -89,11 +90,26 @@ check "Unbound er genstartet"            '^true 1$'             "$(api summary |
 wait_for "Healthcheck er grøn" 90 "docker inspect -f '{{.State.Health.Status}}' $SRV | grep -qx healthy"
 
 echo "      Hukommelse: $(docker stats --no-stream --format '{{.MemUsage}}' $SRV)"
+# Server nummer to, som følger den første
+T4=172.30.53.4
+check "Nummer to får adgang"             'Det virker: [0-9]+ lister og 1 regler' \
+    "$(sudo cat "$DATA/sync.key" | docker run --rm -i --network $NET -v "$DATA2:/data" unhole --follow http://$S4:8080 2>&1)"
+docker run -d --name $SRV2 --network $NET --ip $T4 -e UNHOLE_PASSWORD=test -v "$DATA2:/data" unhole >/dev/null
+wait_for "Nummer to blokerer efter samme regler" 60 "ask @$T4 www.example.org A +short | grep -qx 0.0.0.0"
+wait_for "Nummer to henter selv listerne" 120 "ask @$T4 doubleclick.net A +short | grep -qx 0.0.0.0"
+check "Lokalt navn på nummer to"         "^$C4\$"               "$(ask @$T4 klient.lan A +short)"
+docker exec $CLI curl -fsS -u x:test -H 'X-Unhole: 1' -d '{"domain":"iana.org","action":"deny"}' "http://$T4:8080/api/domain" >/dev/null
+check "Ændring på nummer to gælder også den første" '^0\.0\.0\.0$' "$(ask @$S4 iana.org A +short)"
+
 start=$SECONDS
 docker stop -t 20 $SRV >/dev/null
 check "Stopper pænt"                     '^0 [0-9]$'            "$(docker inspect -f '{{.State.ExitCode}}' $SRV) $((SECONDS - start))"
 
+check "Nummer to svarer, når den første er nede" '^[0-9.]+$'   "$(ask @$T4 ietf.org A +short +time=5 +tries=3)"
+check "Nummer to blokerer stadig"        '^0\.0\.0\.0$'         "$(ask @$T4 iana.org A +short)"
+
 if [[ $failed == 1 ]]; then
+    echo "--- log 2 ---"; docker logs $SRV2 2>&1 | tail -30
     echo "--- log ---"; docker logs $SRV 2>&1 | tail -60
 fi
 exit $failed

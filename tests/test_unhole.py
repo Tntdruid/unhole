@@ -577,6 +577,120 @@ class KeaTests(Base):
         self.assertIn("HTTP 401 - tjek API-nøglen", kea.error)
 
 
+class SyncTests(unittest.TestCase):
+    def node(self, follow="", **config):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        cfg = unhole.Config(tmp.name)
+        cfg.data.update({"lists": [], "follow": follow, **config})
+        cfg.save()
+        stats = unhole.Stats(os.path.join(tmp.name, "stats.db"), 7)
+        self.addCleanup(stats.stop)
+        server = unhole.Server(cfg, stats, None)
+        web = unhole.ThreadingHTTPServer(("127.0.0.1", 0), unhole.make_web(server, "pw"))
+        threading.Thread(target=web.serve_forever, daemon=True).start()
+
+        def stop():
+            web.shutdown()
+            web.server_close()
+        self.addCleanup(stop)
+        server.stop, server.url = stop, "http://127.0.0.1:%d" % web.server_port
+        return server
+
+    def pair(self):
+        main = self.node(groups=["Default", "TV"], lists=[{"url": "http://l"}], clients={TV: ["TV"]}, hosts=["10.0.0.1 nas.lan"],
+                         domains=[{"domain": "ads.example", "action": "deny"}])
+        main.kea.hosts = ["10.0.0.2 pc.lan pc"]
+        main.reload()
+        second = self.node(follow=main.url)
+        unhole.load_secret(second.sync.key_file, main.sync.key())
+        return main, second
+
+    def post(self, server, path, body):
+        r = urllib.request.Request(server.url + path, data=json.dumps(body).encode(), headers={
+            "X-Unhole": "1", "Authorization": "Basic " + base64.b64encode(b"x:pw").decode()})
+        try:
+            with urllib.request.urlopen(r, timeout=10) as f:
+                return f.status, json.loads(f.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    def test_second_server_gets_everything_and_survives(self):
+        main, second = self.pair()
+        self.assertTrue(second.sync.pull(second), second.sync.error)
+        self.assertEqual(second.policy.decide("ads.example", 1), "domæne")
+        self.assertEqual(sorted(second.policy.forward), ["nas.lan", "pc", "pc.lan"])
+        self.assertEqual(second.policy.client_mask("10.0.0.9", TV), 2)
+        self.assertEqual(second.cfg["follow"], main.url, "egne indstillinger røres ikke")
+        self.assertEqual([f["ip"] for f in main.sync.status()["followers"]], ["127.0.0.1"])
+        policy = second.policy
+        second.sync.pull(second)
+        self.assertIs(second.policy, policy, "intet bygges om uden ændringer")
+        main.stop()
+        self.assertFalse(second.sync.pull(second))
+        self.assertTrue(second.sync.error)
+        self.assertEqual(second.policy.decide("ads.example", 1), "domæne")
+        again = unhole.Server(unhole.Config(second.cfg.dir), second.stats, None)
+        self.assertIn("pc.lan", again.policy.forward, "huskes efter en genstart uden hovedserver")
+
+    def test_changes_go_through_main(self):
+        main, second = self.pair()
+        second.sync.pull(second)
+        self.assertEqual(self.post(second, "/api/domain", {"domain": "ny.example", "action": "deny"}), (200, {"ok": True}))
+        for server in (main, second):
+            self.assertEqual(server.policy.decide("ny.example", 1), "domæne")
+        self.assertEqual(self.post(second, "/api/domain", {"domain": "<b>", "action": "deny"}), (400, {"error": "Ugyldigt domæne"}))
+        self.post(second, "/api/pause", {"seconds": 300})
+        self.assertTrue(main.paused_until > time.time() and second.paused_until > time.time())
+        self.post(main, "/api/pause", {"seconds": 0})
+        second.sync.pull(second)
+        self.assertEqual(second.paused_until, 0)
+        main.stop()
+        self.assertEqual(self.post(second, "/api/domain", {"domain": "x.example", "action": "deny"})[0], 502)
+        self.assertEqual(self.post(second, "/api/pause", {"seconds": 300})[0], 200)
+        self.assertGreater(second.paused_until, time.time())
+
+    def test_wrong_key_and_replay(self):
+        main, second = self.pair()
+        second.sync.key = lambda: "forkert"
+        self.assertFalse(second.sync.pull(second))
+        self.assertIn("forkert nøgle", second.sync.error)
+        self.assertEqual(second.cfg["domains"], [])
+        key, now, path = main.sync.key(), str(int(time.time())), "/api/pause"
+        body = b'{"seconds": 300}'
+
+        def send(body, stamp, nonce, signed):
+            r = urllib.request.Request(main.url + path, data=body, headers={"X-Unhole-Sync": ":".join((stamp, nonce, signed))})
+            try:
+                return urllib.request.urlopen(r, timeout=5).status
+            except urllib.error.HTTPError as e:
+                return e.code
+        good = unhole.signature(key, "POST", path, now, "n1", body)
+        self.assertEqual(send(b'{"seconds": 999}', now, "n1", good), 401, "ændret indhold")
+        self.assertEqual(send(body, now, "n1", good), 200)
+        self.assertEqual(send(body, now, "n1", good), 401, "samme kald igen")
+        old = str(int(time.time()) - 600)
+        self.assertEqual(send(body, old, "n2", unhole.signature(key, "POST", path, old, "n2", body)), 401, "for gammelt")
+
+    def test_empty_main_and_loops_are_refused(self):
+        main, second = self.pair()
+        second.sync.pull(second)
+        main.cfg.data["domains"] = []
+        self.assertFalse(second.sync.pull(second))
+        self.assertIn("tom", second.sync.error)
+        self.assertEqual(len(second.cfg["domains"]), 1)
+        main.cfg.data["follow"] = second.url
+        self.assertFalse(second.sync.pull(second))
+        self.assertIn("følger selv", second.sync.error)
+
+    def test_lists_change_triggers_rebuild(self):
+        main, second = self.pair()
+        before = unhole.lists_id(second.cfg)
+        second.sync.pull(second)
+        self.assertNotEqual(unhole.lists_id(second.cfg), before)
+        self.assertEqual(unhole.lists_id(second.cfg), unhole.lists_id(main.cfg))
+
+
 class ImportTests(Base):
     def test_import(self):
         api = {"groups": {"groups": [{"id": 0, "name": "Default", "enabled": True}, {"id": 3, "name": "TV", "enabled": True},
