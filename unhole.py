@@ -231,6 +231,8 @@ def group_mask(groups, names):
 # --- Lister -----------------------------------------------------------------
 
 DOMAIN_RE = re.compile(r"(?=.{4,253}$)(?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$")
+# "domæne##.reklame", "domæne#@#..." o.l. skjuler dele af en side i browseren og siger intet om DNS
+COSMETIC_RE = re.compile(r"#[@?$%]*#")
 LOCAL_NAMES = {"localhost.localdomain", "ip6-localhost", "local"}
 EXACT, TREE, ALLOW = "=", "*", "@"
 
@@ -247,6 +249,8 @@ def parse_list(text):
             # Regler med betingelser ($third-party o.l.) kan ikke afgøres i DNS
             if sep and rest in ("", "$important") and DOMAIN_RE.match(domain):
                 yield kind, domain
+            continue
+        if COSMETIC_RE.search(line.split()[0]):
             continue
         words = line.split("#", 1)[0].split()
         if len(words) > 1:

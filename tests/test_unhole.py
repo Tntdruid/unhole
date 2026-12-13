@@ -147,10 +147,16 @@ class Lists(Base):
         @@||god.example^
         https://phish.example/sti
         1.2.3.4
+        side.example###reklame
+        side.example##.banner > div
+        side.example#@#.banner
+        side.example#?#div:has(.ad)
+        0.0.0.0 kommentar.example ## bemærkning
         <html>fejlside</html>"""
         self.assertEqual(list(unhole.parse_list(text)), [
             ("=", "ads.example.com"), ("=", "tracker.example.com"), ("=", "plain.example.net"),
-            ("*", "wild.example"), ("*", "abp.example"), ("*", "abp2.example"), ("@", "god.example")])
+            ("*", "wild.example"), ("*", "abp.example"), ("*", "abp2.example"), ("@", "god.example"),
+            ("=", "kommentar.example")])
 
     def test_gravity_exact_tree_and_groups(self):
         self.cfg.data["groups"] = ["Default", "TV"]

@@ -17,6 +17,17 @@ enheder ──► unhole (port 53) ──► Unbound (127.0.0.1:5335) ──► 
 
 Brug en ny maskine eller LXC/VM med Docker på samme netværk som enhederne. Port 53, 5335 og 8080 skal være ledige.
 
+På Debian og Ubuntu optager `systemd-resolved` ofte port 53. Sådan frigøres den:
+
+```bash
+sudo mkdir -p /etc/systemd/resolved.conf.d
+printf '[Resolve]\nDNSStubListener=no\n' | sudo tee /etc/systemd/resolved.conf.d/unhole.conf
+sudo ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf
+sudo systemctl restart systemd-resolved
+```
+
+Start derefter unhole:
+
 ```bash
 docker compose build
 docker compose run --rm unhole --import-pihole http://10.10.1.1
