@@ -73,7 +73,7 @@ check "Ny offentlig IPv6-adresse får svar" '^[0-9.]+$'         "$(ask @$S6P -b 
 ask @$S6 -b $C6B iana.org A +short >/dev/null
 sleep 4
 summary=$(api "summary")
-check "Alle adresser er én klient"       '^1 klient\.lan [5-9]$' \
+check "Alle adresser er én klient"       '^1 klient\.lan [4-9]$' \
     "$(jq -r '"\(.clients | length) \(.clients[0].name) \(.clients[0].ips | length)"' <<<"$summary")"
 jq -r '.clients[] | "      \(.client) \(.name): \(.ips | join(", "))"' <<<"$summary"
 check "Unbound kører"                    '^true 0$'             "$(jq -r '"\(.unbound.running) \(.unbound.restarts)"' <<<"$summary")"

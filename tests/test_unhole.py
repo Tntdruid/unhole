@@ -385,6 +385,7 @@ class ServerTests(Base):
         await self.server()
         for ip in ("10.10.1.19", "2001:db8::1", "2001:db8::1", "2001:db8::2"):
             await self.ask("ads.example" if ip.endswith("2") else "a.example", ip=ip)
+        await self.ask("use-application-dns.net", ip="127.0.0.1")   # healthcheck: tæller ikke med
         self.stats.stop()
         out = self.stats.summary(24, self.s.name_of)
         self.assertEqual([(c["name"], c["total"], c["blocked"], len(c["ips"])) for c in out["clients"]],

@@ -989,7 +989,10 @@ class Server:
                 status, reason = "blocked", verdict
                 rdata = {A: b"\0" * 4, AAAA: b"\0" * 16}.get(q.qtype)
                 reply = make_reply(buf, q, NOERROR, [(q.name, q.qtype, BLOCK_TTL, rdata)] if rdata else [])
-        self.stats.add(time.time(), mac or ip, ip, q.name, q.qtype, status, reason, (time.perf_counter() - start) * 1000)
+        # Maskinens egne opslag, fx Dockers healthcheck hvert minut, er ikke en klient
+        if not ipaddress.ip_address(ip).is_loopback:
+            self.stats.add(time.time(), mac or ip, ip, q.name, q.qtype, status, reason,
+                           (time.perf_counter() - start) * 1000)
         return reply
 
     def on_udp(self, data, addr, send):
