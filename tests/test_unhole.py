@@ -741,8 +741,9 @@ class SyncTests(unittest.TestCase):
         main = self.node(groups=["Default", "TV"], clients={TV.upper(): ["TV"], "10.0.0.7": ["TV"], "10.1.0.0/16": ["Default", "TV"]})
         main.kea.hosts = ["# %s tv.lan" % TV]
         main.reload()
-        for client, ip in ((PC, "10.0.0.7"), (PC, "fd00::7"), ("aa:00:00:00:00:09", "10.1.0.9")):
-            main.stats.add(time.time(), client, ip, "a.example", 1, "ok", "", 1.0)
+        # Den nyeste adresse er en skiftende IPv6, men enheden skal stadig vises med den adresse, den er sat op med
+        for ago, client, ip in ((9, PC, "10.0.0.7"), (0, PC, "fd00::7"), (0, "aa:00:00:00:00:09", "10.1.0.9")):
+            main.stats.add(time.time() - ago, client, ip, "a.example", 1, "ok", "", 1.0)
         main.stats.stop()
         self.assertEqual([(d["id"], d["name"], len(d["ips"]), d["groups"], d["own"]) for d in unhole.group_overview(main)["devices"]], [
             ("aa:00:00:00:00:09", "10.1.0.9", 1, ["Default", "TV"], False), (TV, "tv.lan", 0, ["TV"], True),

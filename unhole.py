@@ -1506,7 +1506,7 @@ def group_overview(server):
         client = owner.get(who, who)
         ips = seen.get(client, [])
         shown.add(client)
-        name = who if "/" in who else server.name_of(client, ips or ([who] if not MAC_RE.match(who) else []))
+        name = who if "/" in who else server.name_of(client, ips if MAC_RE.match(who) else [who, *ips])
         devices.append({"id": who, "name": name, "ips": ips, "groups": groups_of(groups, names), "own": True})
     for client, ips in seen.items():
         if client not in shown:
