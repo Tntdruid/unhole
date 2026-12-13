@@ -65,6 +65,12 @@ OPNsense et selvsigneret, så læg det i `data/` og skriv filnavnet i `ca_cert` 
 
 Navne i `hosts` vinder over navne fra DHCP. Svarer OPNsense ikke, bruges de sidst hentede navne.
 
+## Grupper
+
+En enhed følger de regler og lister, der har mindst én gruppe til fælles med den. Nye enheder får den første gruppe. En
+enhed uden grupper bliver slet ikke blokeret. Opret, omdøb og slet grupper under fanen **Grupper**, og klik på en gruppe
+ud for en enhed, regel eller liste for at slå den til eller fra. Det virker med det samme.
+
 ## To servere
 
 Med to servere har netværket stadig DNS, når den ene er nede. Nummer to henter regler, lister, grupper, klienter, lokale
@@ -101,7 +107,7 @@ Alt ligger i `data/config.json`. Genstart efter ændringer.
 
 ## Det kan den ikke
 
-Samlet statistik for flere servere, DHCP, redigering af lister og grupper på websiden (regler for domæner kan godt redigeres) og Pi-holes `;querytype=`-regler.
+Samlet statistik for flere servere, DHCP, tilføjelse af lister på websiden (de står i `config.json`) og Pi-holes `;querytype=`-regler.
 
 ## Test
 

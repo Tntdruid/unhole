@@ -172,6 +172,21 @@ class Lists(Base):
         self.assertEqual(p.decide("x.y.b.example", 2), "liste")
         self.assertIsNone(p.decide("notb.example", 2))
         self.assertTrue(p.decide("faelles.example", 1) and p.decide("faelles.example", 2))
+        # Andre grupper virker med det samme, uden at filen bygges igen
+        before = unhole.lists_id(self.cfg)
+        self.cfg.data["lists"][0]["groups"] = ["TV"]
+        self.cfg.data["lists"][1]["enabled"] = False
+        p = unhole.Policy(self.cfg, g)
+        self.assertEqual([bool(p.decide("a.example", m)) for m in (0, 1, 2)], [False, False, True])
+        self.assertIsNone(p.decide("x.b.example", 2))
+        self.cfg.data["lists"][1]["enabled"] = True
+        self.assertEqual(unhole.lists_id(self.cfg), before)
+
+    def test_many_lists_in_many_combinations(self):
+        texts = ["\n".join("d%d.example" % i for i in range(1, 70000) if i >> bit & 1) for bit in range(17)]
+        p = unhole.Policy(self.cfg, self.gravity(*[(t, {}) for t in texts]))
+        self.assertTrue(p.decide("d69999.example", 1) and p.decide("d1.example", 1))
+        self.assertIsNone(p.decide("d70000.example", 1))
 
     def test_list_exceptions_and_allow_lists(self):
         g = self.gravity(("||a.example^\n@@||ok.a.example^\nb.example", {}), ("b.example", {"type": "allow"}))
@@ -403,6 +418,19 @@ class ServerTests(Base):
         self.assertEqual([q["name"] for q in self.stats.recent(self.s.name_of, "ads")], ["ads.example"])
         self.assertEqual(self.stats.recent(self.s.name_of, "%"), [])
 
+    def test_repeated_queries_are_one_line(self):
+        stats = unhole.Stats(os.path.join(self.tmp.name, "stats.db"), 7)
+        now = time.time()
+        for ago, client, qtype, status in ((0, PC, 28, "blocked"), (1, TV, 1, "blocked"), (2, PC, 1, "blocked"), (200, PC, 65, "blocked"),
+                                           (201, PC, 1, "ok"), (900, PC, 1, "blocked")):
+            stats.add(now - ago, client, "10.0.0.1", "a.example", qtype, status, "", 1.0)
+        stats.stop()
+        out = stats.recent(lambda client, ips: client)
+        self.assertEqual([(q["client"], q["status"], q["types"], q["count"], round(q["ts"] - q["first"])) for q in out],
+                         [(PC, "blocked", ["A", "AAAA", "HTTPS"], 3, 200), (TV, "blocked", ["A"], 1, 0), (PC, "ok", ["A"], 1, 0),
+                          (PC, "blocked", ["A"], 1, 0)])
+        self.assertEqual(sum(q["count"] for q in stats.recent(lambda client, ips: client, limit=1)), 3)
+
     @aio
     async def test_web(self):
         await self.server()
@@ -483,7 +511,8 @@ class KeaTests(Base):
         kea = self.kea()
         self.assertTrue(kea.refresh())
         self.assertEqual(kea.hosts, ["10.0.0.20 nas.lan nas", "10.0.0.5 printer.lan printer", "10.0.0.100 laptop1.lan laptop1",
-                                     "fd00::42 printer.lan printer"])
+                                     "fd00::42 printer.lan printer", "# aa:00:00:00:00:05 printer.lan"])
+        self.assertEqual(unhole.Policy(self.cfg, unhole.Gravity("x"), kea.hosts).mac_names, {"aa:00:00:00:00:05": "printer.lan"})
         self.assertFalse(kea.refresh(), "intet ændret")
         self.assertEqual(unhole.Kea(self.cfg).hosts, kea.hosts, "huskes efter en genstart")
 
@@ -494,7 +523,7 @@ class KeaTests(Base):
             self.rows = dict.fromkeys(self.rows, answer)
             self.assertFalse(kea.refresh())
             self.assertTrue(kea.error)
-            self.assertEqual(len(kea.hosts), 4)
+            self.assertEqual(len(kea.hosts), 5)
 
     def test_short_outage_is_retried_soon_and_not_reported(self):
         kea = self.kea()
@@ -667,6 +696,57 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(self.post(second, "/api/domain", {"domain": "x.example", "action": "deny"})[0], 502)
         self.assertEqual(self.post(second, "/api/pause", {"seconds": 300})[0], 200)
         self.assertGreater(second.paused_until, time.time())
+
+    def test_groups(self):
+        main, second = self.pair()
+        second.sync.pull(second)
+        post = lambda path, **body: self.post(second, path, body)[0]
+        names = lambda: [s.cfg["groups"] for s in (main, second)]
+        device = lambda who: next(d for d in unhole.group_overview(main)["devices"] if d["id"] == who)
+        main.cfg.data["domains"][0]["groups"] = ["Default"]
+        main.reload()
+        # En kopi får de samme regler og lister, også dem uden angivet gruppe
+        self.assertEqual(post("/api/group", action="add", name=" Børn  2 ", copy="Default"), 200)
+        self.assertEqual(names(), [["Default", "TV", "Børn 2"]] * 2)
+        self.assertEqual([main.policy.decide("ads.example", m) for m in (1, 2, 4)], ["domæne", None, "domæne"])
+        self.assertEqual(main.cfg["lists"][0]["groups"], ["Default", "Børn 2"])
+        self.assertEqual((post("/api/group", action="add", name="tv"), post("/api/group", action="add", name=" "),
+                          post("/api/group", action="add", name="x", copy="findes ikke")), (400, 400, 400))
+        # Enheder: en ny begynder med den første gruppe, og MAC-adressen må være skrevet anderledes
+        self.assertEqual(post("/api/member", kind="client", id=PC, group="Børn 2", on=True), 200)
+        self.assertEqual(second.policy.client_mask("10.0.0.9", PC), 5)
+        self.assertEqual(post("/api/member", kind="client", id=TV.upper().replace(":", "-"), group="TV", on=False), 200)
+        self.assertEqual((main.policy.client_mask("10.0.0.9", TV), device(TV)["groups"], len(main.cfg["clients"])), (0, [], 2))
+        self.assertEqual(post("/api/member", kind="client", id="vrøvl", group="TV", on=True), 400)
+        # Regler og lister
+        rule = {"domain": "ads.example", "action": "deny", "kind": "exact"}
+        self.assertEqual(post("/api/member", kind="rule", id=rule, group="TV", on=True), 200)
+        self.assertEqual(second.policy.decide("ads.example", 2), "domæne")
+        self.assertEqual(post("/api/member", kind="rule", id=dict(rule, domain="nej.example"), group="TV", on=True), 400)
+        self.assertEqual(post("/api/member", kind="list", id={"url": "http://l", "type": "block"}, group="Default", on=False), 200)
+        self.assertEqual(second.cfg["lists"][0]["groups"], ["Børn 2"])
+        self.assertEqual(post("/api/member", kind="andet", id={}, group="TV", on=True), 400)
+        # Omdøb og slet: ingen enhed må miste al blokering, fordi dens eneste gruppe forsvinder
+        self.assertEqual(post("/api/group", action="rename", name="Børn 2", new="Unge"), 200)
+        self.assertEqual(device(PC)["groups"], ["Default", "Unge"])
+        post("/api/member", kind="client", id=PC, group="Default", on=False)
+        self.assertEqual(post("/api/group", action="remove", name="Unge"), 200)
+        self.assertEqual((device(PC)["groups"], names()), (["Default"], [["Default", "TV"]] * 2))
+        self.assertEqual(main.cfg["lists"][0]["groups"], [])
+        self.assertEqual(post("/api/group", action="remove", name="Default"), 400)
+        self.assertEqual((post("/api/client/forget", id=TV), post("/api/client/forget", id=TV)), (200, 400))
+        self.assertEqual(second.policy.client_mask("10.0.0.9", TV), 1)
+
+    def test_device_overview(self):
+        main = self.node(groups=["Default", "TV"], clients={TV.upper(): ["TV"], "10.0.0.7": ["TV"], "10.1.0.0/16": ["Default", "TV"]})
+        main.kea.hosts = ["# %s tv.lan" % TV]
+        main.reload()
+        for client, ip in ((PC, "10.0.0.7"), (PC, "fd00::7"), ("aa:00:00:00:00:09", "10.1.0.9")):
+            main.stats.add(time.time(), client, ip, "a.example", 1, "ok", "", 1.0)
+        main.stats.stop()
+        self.assertEqual([(d["id"], d["name"], len(d["ips"]), d["groups"], d["own"]) for d in unhole.group_overview(main)["devices"]], [
+            ("aa:00:00:00:00:09", "10.1.0.9", 1, ["Default", "TV"], False), (TV, "tv.lan", 0, ["TV"], True),
+            ("10.0.0.7", "10.0.0.7", 2, ["TV"], True), ("10.1.0.0/16", "10.1.0.0/16", 0, ["Default", "TV"], True)])
 
     def test_wrong_key_and_replay(self):
         main, second = self.pair()

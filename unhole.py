@@ -317,12 +317,18 @@ def download(url, cache_base, timeout=60, limit=300 << 20):
 
 
 def lists_id(cfg):
-    """Ændres, når listerne eller grupperne ændres, så blokeringsfilen skal bygges igen."""
-    return hashlib.sha256(json.dumps([cfg["lists"], cfg["groups"]], sort_keys=True).encode()).hexdigest()
+    """Ændres, når der kommer andre lister, så blokeringsfilen skal bygges igen. Grupperne betyder intet her."""
+    wanted = sorted({list_key(item) for item in cfg["lists"] if item.get("enabled", True)})
+    return hashlib.sha256(json.dumps(["pr. liste", wanted]).encode()).hexdigest()
+
+
+def list_key(item):
+    return item["url"], item.get("type", "block")
 
 
 def build_gravity(cfg):
-    """Henter alle lister og skriver gravity.bin: sorterede 8-byte-nøgler plus et gruppe-indeks pr. nøgle.
+    """Henter alle lister og skriver gravity.bin: sorterede 8-byte-nøgler plus et indeks pr. nøgle til de lister,
+    den står på (en bit pr. liste). Grupperne slås op ved brug, så de kan ændres uden at bygge filen igen.
 
     Køres i sin egen proces, så hukommelsen fra opbygningen forsvinder igen.
     """
@@ -333,7 +339,7 @@ def build_gravity(cfg):
         if not item.get("enabled", True):
             continue
         url = item["url"]
-        mask = group_mask(item.get("groups"), cfg["groups"])
+        mask = 1 << len(report)
         text, status = download(url, os.path.join(cache, hashlib.sha256(url.encode()).hexdigest()[:20]))
         count = 0
         for kind, domain in parse_list(text or ""):
@@ -344,7 +350,7 @@ def build_gravity(cfg):
             new = found[k] | mask if k in found else mask
             # Genbrug samme int-objekt for samme maske
             found[k] = mask_index.setdefault(new, new)
-        report.append({"url": url, "domains": count, "status": status})
+        report.append({"url": url, "type": item.get("type", "block"), "domains": count, "status": status})
         log.info("%8d  %s  (%s)", count, url, status)
     if cfg["lists"] and not found:
         log.error("Ingen domæner fundet - beholder den gamle blokeringsfil")
@@ -352,8 +358,8 @@ def build_gravity(cfg):
     keys = array.array("Q", sorted(found))
     masks = sorted(set(found.values()))
     index = {m: i for i, m in enumerate(masks)}
-    refs = array.array("H", (index[found[k]] for k in keys))
-    head = json.dumps({"n": len(keys), "masks": masks, "time": int(time.time()), "lists": report, "id": lists_id(cfg),
+    refs = array.array("H" if len(masks) < 65536 else "I", (index[found[k]] for k in keys))
+    head = json.dumps({"n": len(keys), "masks": masks, "time": int(time.time()), "lists": report, "id": lists_id(cfg), "by_list": True,
                        "order": sys.byteorder}).encode()
     head += b" " * (-(len(head) + 8) % 8)
     write_atomic(os.path.join(cfg.dir, "gravity.bin"),
@@ -386,7 +392,8 @@ class Gravity:
         start = 16 + size
         view = memoryview(self.map)
         self.keys = view[start:start + 8 * self.n].cast("Q")
-        self.refs = view[start + 8 * self.n:start + 10 * self.n].cast("H")
+        width = "H" if len(self.masks) < 65536 else "I"
+        self.refs = view[start + 8 * self.n:start + (8 + struct.calcsize(width)) * self.n].cast(width)
 
     def mask(self, kind, domain):
         k = key(kind, domain)
@@ -438,6 +445,13 @@ class Policy:
                         self.bad.append("%s: %s" % (text, e))
                     continue
             target[text] = target.get(text, 0) | mask
+        self.list_groups = None
+        if gravity.info.get("by_list"):
+            groups = {}
+            for item in cfg["lists"]:
+                if item.get("enabled", True):
+                    groups[list_key(item)] = groups.get(list_key(item), 0) | group_mask(item.get("groups"), names)
+            self.list_groups = [groups.get(list_key(item), 0) for item in gravity.info["lists"]]
         self.by_mac, self.by_net = {}, []
         for who, groups in cfg["clients"].items():
             mask = group_mask(groups, names)
@@ -449,6 +463,8 @@ class Policy:
         self.decide = functools.lru_cache(maxsize=20000)(self._decide)
 
         self.forward, self.reverse, self.alias = {}, {}, {}
+        self.mac_names = dict(line.split()[1:] for line in dhcp_hosts if line.startswith("#"))
+        dhcp_hosts = [line for line in dhcp_hosts if not line.startswith("#")]
         # Dine egne navne vinder over navne fra DHCP, hver for sig for IPv4 og IPv6
         own = {(":" in words[0], h.lower()) for words in map(str.split, cfg["hosts"]) for h in words[1:]}
         dhcp = [line for line in dhcp_hosts
@@ -488,7 +504,9 @@ class Policy:
             if hit is not None:
                 return hit if action == "deny" else ""
         g = self.gravity
-        if g.n:
+        if self.list_groups is not None:    # fra grupper til de lister, de bruger
+            mask = sum(1 << i for i, groups in enumerate(self.list_groups) if groups & mask)
+        if g.n and mask:
             parents = list(suffixes(name))
             if any(g.mask(ALLOW, p) & mask for p in parents):
                 return ""
@@ -530,6 +548,9 @@ class Policy:
 
 
 # --- Navne fra OPNsense ------------------------------------------------------
+
+MAC_RE = re.compile(r"[0-9a-f]{2}(?::[0-9a-f]{2}){5}$", re.I)
+
 
 class Kea:
     """Henter navne fra Kea DHCP på OPNsense: reservationer og leases, IPv4 og IPv6."""
@@ -580,7 +601,7 @@ class Kea:
             return json.loads(r.read())["rows"]
 
     def fetch(self):
-        """Linjer som "10.0.0.5 pc.lan pc"."""
+        """Linjer som "10.0.0.5 pc.lan pc", og "# <MAC> pc.lan" til enheder, der ikke har været her endnu."""
         leases, domain = self.cfg["opnsense"].get("leases", True), self.cfg["opnsense"]["domain"].lower().strip(".")
         found = []
         for version in (4, 6):
@@ -598,15 +619,18 @@ class Kea:
         for _ip, host, mac in found[0]:
             if host and mac:
                 by_mac.setdefault(mac.lower(), host)
-        out = []
+        out, macs = [], {}
         for rows in found:
             seen = set()
             for ip, host, mac in rows:
                 host = re.sub(r"[^a-z0-9-]", "", (host or by_mac.get((mac or "").lower(), "")).split(".")[0].lower())
+                full = host + "." + domain if domain else host
+                if host and mac and MAC_RE.match(mac):
+                    macs.setdefault(mac.lower(), full)
                 if ip and host and host not in seen:
                     seen.add(host)
-                    out.append("%s %s %s" % (ipaddress.ip_address(ip), host + "." + domain if domain else host, host))
-        return out
+                    out.append("%s %s %s" % (ipaddress.ip_address(ip), full, host))
+        return out + ["# %s %s" % pair for pair in sorted(macs.items())]
 
     def refresh(self):
         """Henter navnene. Returnerer True, hvis noget er ændret. Ved fejl beholdes de gamle."""
@@ -633,7 +657,7 @@ class Kea:
         if changed:
             self.hosts = hosts
             write_atomic(self.cache, "\n".join(hosts).encode("utf-8"))
-            log.info("%d navne hentet fra OPNsense", len(hosts))
+            log.info("%d navne hentet fra OPNsense", sum(not line.startswith("#") for line in hosts))
         # Linjer fra importen, som DHCP også kender, skal følge DHCP fremover og ikke stå fast
         with self.cfg.lock:
             keep = [line for line in self.cfg["hosts"] if line.lower() not in hosts]
@@ -1024,7 +1048,18 @@ class Stats:
         return {"total": total, "blocked": blocked or 0, "errors": errors or 0, "ms": ms, "step": step,
                 "series": series, "clients": clients, "top": top["ok"], "top_blocked": top["blocked"]}
 
-    def recent(self, name_of, search="", status="", limit=200):
+    def devices(self):
+        """Enheder set for nylig, og deres adresser med den nyeste først."""
+        db, out = self.connect(), {}
+        try:
+            for client, ip in db.execute("SELECT client, ip FROM seen ORDER BY ts DESC"):
+                out.setdefault(client, []).append(ip)
+        finally:
+            db.close()
+        return out
+
+    def recent(self, name_of, search="", status="", limit=100):
+        """De seneste forespørgsler. Den samme enheds gentagelser med højst fem minutter imellem er én linje."""
         where, args = ["1"], []
         if search:
             where.append("(name LIKE ? ESCAPE '\\' OR ip LIKE ? ESCAPE '\\')")
@@ -1035,11 +1070,27 @@ class Stats:
         db = self.connect()
         try:
             rows = db.execute("SELECT ts,client,ip,name,type,status,reason,ms FROM queries WHERE %s "
-                              "ORDER BY ts DESC LIMIT ?" % " AND ".join(where), args + [limit]).fetchall()
+                              "ORDER BY ts DESC LIMIT ?" % " AND ".join(where), args + [5000]).fetchall()
         finally:
             db.close()
-        return [{"ts": r[0], "client": name_of(r[1], [r[2]]), "ip": r[2], "name": r[3],
-                 "type": TYPES.get(r[4], str(r[4])), "status": r[5], "reason": r[6], "ms": r[7]} for r in rows]
+        out, newest = [], {}
+        for ts, client, ip, name, qtype, state, reason, ms in rows:
+            same, qtype = (client, name, state), TYPES.get(qtype, str(qtype))
+            item = newest.get(same)
+            if item is None or item["first"] - ts > 300:
+                if len(out) >= limit:
+                    newest.pop(same, None)
+                    continue
+                item = newest[same] = {"ts": ts, "client": client, "ip": ip, "name": name, "types": [], "status": state,
+                                       "reason": reason, "ms": ms, "count": 0}
+                out.append(item)
+            item["first"], item["count"] = ts, item["count"] + 1
+            if qtype not in item["types"]:
+                item["types"].append(qtype)
+        for item in out:
+            item["types"].sort()
+            item["client"] = name_of(item["client"], [item["ip"]])
+        return out
 
 
 # --- Unbound ----------------------------------------------------------------
@@ -1242,7 +1293,7 @@ class Server:
         for ip, mac in list(self.neighbours.table.items()):
             if mac == client and ip in reverse:
                 return reverse[ip]
-        return ips[0] if ips else client
+        return self.policy.mac_names.get(client) or (ips[0] if ips else client)
 
     def may_ask(self, ip, mac):
         """Svar kun eget netværk, så serveren ikke kan misbruges udefra."""
@@ -1424,10 +1475,142 @@ def rule_name(rule):
     return (simple.group(1).replace("\\", "").lower(), True) if simple else (rule["domain"], False)
 
 
-def set_rules(server, rules):
-    server.cfg.data["domains"] = rules
+def rule_key(rule):
+    return rule["domain"], rule["action"], rule.get("kind", "exact")
+
+
+def client_key(who):
+    """MAC-adresser skrives på flere måder. Alt andet skal være en IP-adresse eller et net."""
+    who = who.strip().lower().replace("-", ":")
+    if MAC_RE.match(who):
+        return who
+    net = ipaddress.ip_network(who, strict=False)
+    return str(net.network_address) if net.num_addresses == 1 else str(net)
+
+
+def groups_of(item_groups, names):
+    """Navnene på de grupper, der gælder. Ingen angivelse betyder den første."""
+    return [g for i, g in enumerate(names) if group_mask(item_groups, names) >> i & 1]
+
+
+def group_overview(server):
+    """Alt, hvad websiden skal bruge for at vise og ændre grupper."""
+    cfg, policy, seen = server.cfg, server.policy, server.stats.devices()
+    with cfg.lock:
+        names, known = list(cfg["groups"]), {client_key(who): groups for who, groups in cfg["clients"].items()}
+        lists = [{"url": x["url"], "type": x.get("type", "block"), "enabled": x.get("enabled", True),
+                  "groups": groups_of(x.get("groups"), names)} for x in cfg["lists"]]
+    owner = {ip: client for client, ips in seen.items() if client not in known for ip in ips}
+    devices, shown = [], set()
+    for who, groups in known.items():
+        client = owner.get(who, who)
+        ips = seen.get(client, [])
+        shown.add(client)
+        name = who if "/" in who else server.name_of(client, ips or ([who] if not MAC_RE.match(who) else []))
+        devices.append({"id": who, "name": name, "ips": ips, "groups": groups_of(groups, names), "own": True})
+    for client, ips in seen.items():
+        if client not in shown:
+            mask = policy.client_mask(ips[0], client)
+            devices.append({"id": client, "name": server.name_of(client, ips), "ips": ips, "own": False,
+                            "groups": [g for i, g in enumerate(names) if mask >> i & 1]})
+    devices.sort(key=lambda d: (d["name"] == d["id"], d["name"]))
+    return {"groups": names, "devices": devices, "lists": lists}
+
+
+def save_config(server):
     server.cfg.save()
     server.reload()
+
+
+def change_group(server, action, name, new="", copy=""):
+    """Opret, omdøb eller slet en gruppe."""
+    cfg = server.cfg
+    with cfg.lock:
+        names = cfg["groups"]
+        if action in ("add", "rename"):
+            wanted = " ".join((name if action == "add" else new).split())
+            if not 0 < len(wanted) <= 40 or not wanted.isprintable():
+                raise ValueError("Navnet skal være på 1-40 tegn")
+            if wanted.lower() in [g.lower() for g in names if action == "add" or g != name]:
+                raise ValueError("Der er allerede en gruppe, der hedder %s" % wanted)
+        if (copy if action == "add" else name) not in [*names, ""]:
+            return False
+        items = [*cfg["lists"], *cfg["domains"]]
+        if action == "add":
+            for item in items:
+                if copy and copy in groups_of(item.get("groups"), names):
+                    item["groups"] = [*groups_of(item.get("groups"), names), wanted]
+            names.append(wanted)
+        elif action == "rename":
+            change = lambda groups: groups and [wanted if g == name else g for g in groups]
+            for item in items:
+                if "groups" in item:
+                    item["groups"] = change(item["groups"])
+            cfg.data["clients"] = {who: change(groups) for who, groups in cfg["clients"].items()}
+            names[names.index(name)] = wanted
+        elif action == "remove":
+            if name == names[0]:
+                raise ValueError("%s gælder for alle nye enheder og kan ikke slettes" % name)
+            for item in items:
+                if item.get("groups"):
+                    item["groups"] = [g for g in item["groups"] if g != name]
+            for who, groups in cfg["clients"].items():
+                if groups and name in groups:
+                    # En enhed må ikke miste al blokering, bare fordi dens eneste gruppe forsvinder
+                    cfg["clients"][who] = [g for g in groups if g != name] or [names[0]]
+            names.remove(name)
+        else:
+            return False
+        save_config(server)
+    return True
+
+
+def change_member(server, kind, item, group, on):
+    """Slå én gruppe til eller fra for en enhed, en regel eller en liste."""
+    cfg = server.cfg
+    with cfg.lock:
+        names = cfg["groups"]
+        if group not in names:
+            return False
+        toggle = lambda groups: [g for g in names if (on if g == group else g in groups)]
+        if kind == "client":
+            who = client_key(item)
+            found = [k for k in cfg["clients"] if client_key(k) == who]
+            if found:
+                now = groups_of(cfg["clients"][found[0]], names)
+            else:
+                ips = server.stats.devices().get(who, []) if MAC_RE.match(who) else [who.partition("/")[0]]
+                mask = server.policy.client_mask(ips[0], who) if ips else 1
+                now = [g for i, g in enumerate(names) if mask >> i & 1]
+            for k in found:
+                del cfg["clients"][k]
+            cfg["clients"][who] = toggle(now)
+        else:
+            rows, key = {"rule": (cfg["domains"], rule_key), "list": (cfg["lists"], list_key)}[kind]
+            found = [x for x in rows if key(x) == key(item)]
+            for x in found:
+                x["groups"] = toggle(groups_of(x.get("groups"), names))
+            if not found:
+                return False
+        save_config(server)
+    return True
+
+
+def forget_client(server, who):
+    """Enheden følger igen den første gruppe eller det net, den er på."""
+    with server.cfg.lock:
+        clients = server.cfg["clients"]
+        keep = {k: v for k, v in clients.items() if client_key(k) != client_key(who)}
+        if len(keep) == len(clients):
+            return False
+        server.cfg.data["clients"] = keep
+        save_config(server)
+    return True
+
+
+def set_rules(server, rules):
+    server.cfg.data["domains"] = rules
+    save_config(server)
 
 
 def change_rule(server, domain, action, tree):
@@ -1448,7 +1631,7 @@ def change_rule(server, domain, action, tree):
 def remove_rule(server, domain, action, kind):
     with server.cfg.lock:
         rules = server.cfg["domains"]
-        keep = [d for d in rules if (d["domain"], d["action"], d.get("kind", "exact")) != (domain, action, kind)]
+        keep = [d for d in rules if rule_key(d) != (domain, action, kind)]
         if len(keep) == len(rules):
             return False
         set_rules(server, keep)
@@ -1523,8 +1706,11 @@ def make_web(server, password):
                 self.send(200, data)
             elif url.path == "/api/queries":
                 self.send(200, server.stats.recent(server.name_of, args.get("search", "")[:100], args.get("status", "")))
+            elif url.path == "/api/groups":
+                self.send(200, group_overview(server))
             elif url.path == "/api/domains":
-                self.send(200, [dict(d, kind=d.get("kind", "exact"), shown=rule_name(d)[0], tree=rule_name(d)[1])
+                self.send(200, [dict(d, kind=d.get("kind", "exact"), shown=rule_name(d)[0], tree=rule_name(d)[1],
+                                     groups=groups_of(d.get("groups"), server.cfg["groups"]))
                                 for d in server.cfg["domains"]])
             else:
                 self.send(404, {"error": "Findes ikke"})
@@ -1588,6 +1774,12 @@ def make_web(server, password):
                 return change_rule(server, body["domain"], body["action"], bool(body.get("tree")))
             elif self.path == "/api/rule/remove":
                 return remove_rule(server, body["domain"], body["action"], body["kind"])
+            elif self.path == "/api/group":
+                return change_group(server, body["action"], body["name"], body.get("new", ""), body.get("copy", ""))
+            elif self.path == "/api/member":
+                return change_member(server, body["kind"], body["id"], body["group"], bool(body["on"]))
+            elif self.path == "/api/client/forget":
+                return forget_client(server, body["id"])
             else:
                 return False
             return True
