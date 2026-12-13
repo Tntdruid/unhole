@@ -1,0 +1,10 @@
+FROM python:3.13-alpine
+# unbound: opslag, dnssec-root: rodnøglen, iproute2: "ip neigh" kobler IP-adresser til MAC-adresser
+RUN apk add --no-cache unbound dnssec-root iproute2 tzdata
+WORKDIR /app
+COPY unhole.py index.html unbound.conf ./
+RUN unbound-checkconf /app/unbound.conf
+ENV PYTHONUNBUFFERED=1 UNHOLE_DATA=/data
+VOLUME /data
+HEALTHCHECK --interval=60s --timeout=10s --start-period=30s CMD nslookup use-application-dns.net 127.0.0.1 2>&1 | grep -q NXDOMAIN
+ENTRYPOINT ["python3", "/app/unhole.py"]

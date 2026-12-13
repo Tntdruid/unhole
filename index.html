@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="da">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>unhole</title>
+<link rel="icon" href="data:,">
+<style>
+:root { color-scheme: light dark;
+  --page:#f9f9f9; --surface:#fff; --ink:#191919; --ink2:#666; --grid:#e7e7e7; --axis:#c2c2c2; --ok:#2a78d6; --blocked:#e34948; }
+@media (prefers-color-scheme: dark) { :root {
+  --page:#0b0b0b; --surface:#191919; --ink:#efefef; --ink2:#9c9c9c; --grid:#303030; --axis:#474747; --ok:#3987e5; --blocked:#e66767; } }
+* { box-sizing:border-box }
+body { margin:0; background:var(--page); color:var(--ink); font:15px/1.45 system-ui,"Segoe UI",sans-serif }
+main { max-width:1120px; margin:0 auto; padding:20px 16px 48px }
+header { display:flex; flex-wrap:wrap; gap:8px 12px; align-items:center; margin-bottom:16px }
+h1 { font-size:20px; margin:0 } h2 { font-size:15px; margin:0 0 10px }
+#state { color:var(--ink2); flex:1 1 220px }
+button,select,input { font:inherit; color:var(--ink); background:var(--surface); border:1px solid var(--axis); border-radius:6px; padding:5px 10px }
+button { cursor:pointer } button:hover { border-color:var(--ink2) }
+:focus-visible { outline:2px solid var(--ok); outline-offset:1px }
+section { background:var(--surface); border:1px solid var(--grid); border-radius:8px; padding:16px; margin-bottom:16px; min-width:0 }
+.tiles { display:grid; grid-template-columns:repeat(auto-fit,minmax(130px,1fr)); gap:16px }
+.tiles div { color:var(--ink2) } .tiles b { display:block; font-size:26px; font-weight:600; color:var(--ink) }
+.two { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,400px),1fr)); gap:0 16px }
+.scroll { overflow-x:auto }
+table { border-collapse:collapse; width:100% }
+th { text-align:left; font-weight:500; color:var(--ink2) }
+th,td { padding:6px 10px 6px 0; border-bottom:1px solid var(--grid); vertical-align:top }
+td.n,th.n { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap }
+td.name { overflow-wrap:anywhere; min-width:150px } small { color:var(--ink2); display:block }
+td button { padding:1px 8px; font-size:13px }
+.bar { height:6px; border-radius:0 4px 4px 0; background:var(--ok); min-width:2px; margin-top:4px }
+.legend { display:flex; gap:16px; color:var(--ink2); font-size:13px; margin-bottom:6px }
+.legend i { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:6px }
+#chart { position:relative } svg { display:block; width:100%; height:200px }
+svg text { fill:var(--ink2); font-size:12px }
+#tip { position:absolute; top:0; pointer-events:none; background:var(--surface); border:1px solid var(--axis); border-radius:6px; padding:6px 10px; font-size:13px; white-space:nowrap }
+.filters { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:10px } .filters input { flex:1 1 180px; min-width:0 }
+#error { color:var(--blocked) } [hidden] { display:none !important }
+</style>
+</head>
+<body>
+<main>
+<header>
+  <h1>unhole</h1><span id="state" role="status">Henter…</span>
+  <select id="hours" aria-label="Periode"><option value="24">Seneste døgn</option><option value="168">Seneste uge</option></select>
+  <button id="pause">Pause 5 min</button><button id="update">Hent lister nu</button>
+</header>
+<p id="error" role="alert" hidden></p>
+<section class="tiles" id="tiles"></section>
+<section><h2>Forespørgsler over tid</h2>
+  <div class="legend"><span><i style="background:var(--ok)"></i>Tilladt</span><span><i style="background:var(--blocked)"></i>Blokeret</span></div>
+  <div id="chart"><svg id="svg" role="img" aria-label="Forespørgsler over tid"></svg><div id="tip" hidden></div></div>
+</section>
+<section><h2>Klienter</h2><div class="scroll"><table><thead><tr><th>Klient</th><th class="n">Forespørgsler</th><th class="n">Blokeret</th></tr></thead><tbody id="clients"></tbody></table></div></section>
+<div class="two">
+  <section><h2>Mest besøgte</h2><table><tbody id="top"></tbody></table></section>
+  <section><h2>Mest blokerede</h2><table><tbody id="topblocked"></tbody></table></section>
+</div>
+<section><h2>Seneste forespørgsler</h2>
+  <div class="filters"><input id="search" type="search" placeholder="Søg domæne eller IP" aria-label="Søg domæne eller IP">
+    <select id="status" aria-label="Status"><option value="">Alle</option><option value="blocked">Blokeret</option><option value="ok">Tilladt</option><option value="local">Lokal</option><option value="error">Fejl</option></select></div>
+  <div class="scroll"><table><thead><tr><th>Tid</th><th>Domæne</th><th>Klient</th><th>Svar</th><th></th></tr></thead><tbody id="queries"></tbody></table></div>
+</section>
+<section><h2>Lister</h2><div class="scroll"><table><thead><tr><th>Liste</th><th class="n">Domæner</th><th>Status</th></tr></thead><tbody id="lists"></tbody></table></div></section>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id), num = n => (n || 0).toLocaleString("da-DK");
+const STATUS = {ok:"Tilladt", blocked:"Blokeret", local:"Lokal", error:"Fejl"};
+let data = null;
+// Al tekst sættes med textContent: domænenavne kommer udefra og må aldrig blive til HTML
+function el(tag, props = {}, ...kids) { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; }
+const row = (...cells) => el("tr", {}, ...cells);
+const fill = (id, rows, empty, cols) => $(id).replaceChildren(...(rows.length ? rows : [row(el("td", {colSpan:cols, textContent:empty}))]));
+
+async function call(path, body) {
+  const r = await fetch(path, body ? {method:"POST", headers:{"X-Unhole":"1"}, body:JSON.stringify(body)} : {});
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error);
+  return j;
+}
+function attempt(fn) { return async (...a) => { try { await fn(...a); $("error").hidden = true; }
+  catch (e) { $("error").textContent = "Noget gik galt: " + e.message; $("error").hidden = false; } }; }
+
+function ruleButton(name, status) {
+  const action = status === "blocked" ? "allow" : "deny";
+  return el("button", {textContent: action === "allow" ? "Tillad" : "Blokér", ariaLabel: (action === "allow" ? "Tillad " : "Blokér ") + name,
+    onclick: attempt(async ev => { const b = ev.currentTarget; await call("/api/domain", {domain:name, action});
+      b.textContent = action === "allow" ? "Tilladt" : "Blokeret"; b.disabled = true; })});
+}
+
+function chart() {
+  const s = data.series, W = $("chart").clientWidth, H = 200, L = 48, B = 22, T = 8, svg = $("svg");
+  const max = Math.max(4, ...s.map(x => x.total)), p = 10 ** Math.floor(Math.log10(max / 4));
+  const tick = [1, 2, 5, 10].map(m => m * p).find(v => v * 4 >= max), y = v => H - B - v / (tick * 4) * (H - B - T);
+  const make = (tag, a, text) => { const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const k in a) e.setAttribute(k, a[k]); if (text != null) e.textContent = text; svg.append(e); return e; };
+  svg.replaceChildren(); svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  for (let i = 0; i <= 4; i++) {
+    make("line", {x1:L, x2:W, y1:y(i * tick), y2:y(i * tick), stroke:i ? "var(--grid)" : "var(--axis)"});
+    make("text", {x:L - 8, y:y(i * tick) + 4, "text-anchor":"end"}, num(i * tick));
+  }
+  const slot = (W - L) / s.length, w = Math.min(24, slot - 2), week = data.step > 3600;
+  const label = ts => new Date(ts * 1000).toLocaleString("da-DK", week ? {weekday:"short", hour:"2-digit"} : {hour:"2-digit", minute:"2-digit"});
+  const every = Math.ceil((week ? 80 : 50) / slot);
+  const top = (x, a, b, color) => { const h = a - b, r = Math.min(4, h, w / 2);
+    if (h > 0) make("path", {d:`M${x},${a}V${b + r}q0,${-r} ${r},${-r}h${w - 2 * r}q${r},0 ${r},${r}V${a}z`, fill:color}); };
+  s.forEach((q, i) => {
+    const x = L + i * slot + (slot - w) / 2, ok = q.total - q.blocked, mid = y(q.blocked);
+    if (ok > 0) { if (q.blocked) make("rect", {x, y:mid, width:w, height:Math.max(0, y(0) - mid), fill:"var(--blocked)"}); top(x, q.blocked ? mid - 2 : mid, y(q.total), "var(--ok)"); }
+    else top(x, y(0), mid, "var(--blocked)");
+    if (i % every === 0) make("text", {x:L + i * slot + slot / 2, y:H - 5, "text-anchor":"middle"}, label(q.ts));
+    const hit = make("rect", {x:L + i * slot, y:0, width:slot, height:H, fill:"transparent"});
+    hit.onpointerenter = () => { const t = $("tip"); t.hidden = false;
+      t.replaceChildren(el("b", {textContent:label(q.ts)}), el("br"), `Tilladt: ${num(ok)}`, el("br"), `Blokeret: ${num(q.blocked)}`);
+      t.style.left = Math.max(0, Math.min(W - t.offsetWidth, L + (i + .5) * slot - t.offsetWidth / 2)) + "px"; };
+    hit.onpointerleave = () => $("tip").hidden = true;
+  });
+}
+
+const refresh = attempt(async () => {
+  data = await call("/api/summary?hours=" + $("hours").value);
+  const u = data.unbound;
+  $("state").textContent = [data.paused ? `Blokering på pause i ${Math.ceil(data.paused / 60)} min` : "Blokering er slået til",
+    u.running ? "Unbound kører" : "Unbound kører IKKE", u.restarts ? `${u.restarts} genstart af Unbound` : "", data.updating ? "henter lister…" : ""].filter(Boolean).join(" · ");
+  $("pause").textContent = data.paused ? "Slå til igen" : "Pause 5 min"; $("update").disabled = data.updating;
+  const pct = data.total ? (data.blocked / data.total * 100).toLocaleString("da-DK", {maximumFractionDigits:1}) : "0";
+  $("tiles").replaceChildren(...[[num(data.total), "forespørgsler"], [num(data.blocked), `blokeret (${pct} %)`], [num(data.clients.length), "klienter"],
+    [data.ms == null ? "–" : Math.round(data.ms) + " ms", "svartid i snit"], [num(data.errors), "fejl"], [num(data.gravity), "domæner på lister"]].map(([v, t]) => el("div", {}, el("b", {textContent:v}), t)));
+  chart();
+  const most = data.clients[0]?.total;
+  fill("clients", data.clients.map(c => { const bar = el("div", {className:"bar"}); bar.style.width = c.total / most * 100 + "%";
+    const more = c.ips.length - 1;
+    return row(el("td", {className:"name", title:c.ips.join("\n")}, c.name, el("small", {textContent:c.client + (more > 0 ? ` · ${more + 1} adresser` : "")}), bar),
+      el("td", {className:"n", textContent:num(c.total)}), el("td", {className:"n", textContent:num(c.blocked)})); }), "Ingen klienter endnu", 3);
+  for (const [id, list, s] of [["top", data.top, "ok"], ["topblocked", data.top_blocked, "blocked"]])
+    fill(id, list.map(d => row(el("td", {className:"name", textContent:d.name}), el("td", {className:"n", textContent:num(d.total)}), el("td", {className:"n"}, ruleButton(d.name, s)))), "Intet endnu", 3);
+  fill("lists", data.lists.map(l => row(el("td", {className:"name", textContent:l.url}), el("td", {className:"n", textContent:num(l.domains)}), el("td", {textContent:l.status}))), "Listerne er ikke hentet endnu", 3);
+});
+let latest = 0;
+const queries = attempt(async () => {
+  const mine = ++latest, list = await call("/api/queries?" + new URLSearchParams({search:$("search").value, status:$("status").value}));
+  if (mine !== latest) return;
+  fill("queries", list.map(q => row(el("td", {textContent:new Date(q.ts * 1000).toLocaleTimeString("da-DK")}),
+    el("td", {className:"name"}, q.name || ".", el("small", {textContent:q.type})), el("td", {className:"name", title:q.ip, textContent:q.client}),
+    el("td", {}, STATUS[q.status], el("small", {textContent:q.reason || Math.round(q.ms) + " ms"})),
+    el("td", {}, q.status === "local" || q.status === "error" ? "" : ruleButton(q.name, q.status)))), "Ingen forespørgsler fundet", 5);
+});
+let typing;
+$("search").oninput = () => { clearTimeout(typing); typing = setTimeout(queries, 250); };
+$("status").onchange = queries; $("hours").onchange = refresh;
+$("pause").onclick = attempt(async () => { await call("/api/pause", {seconds:data?.paused ? 0 : 300}); await refresh(); });
+$("update").onclick = attempt(async () => { await call("/api/update", {}); setTimeout(refresh, 500); });
+addEventListener("resize", () => data && chart());
+refresh(); queries(); setInterval(() => { if (!document.hidden) refresh(); }, 15000);
+</script>
+</body>
+</html>

@@ -1,0 +1,12 @@
+services:
+  unhole:
+    build: .
+    container_name: unhole
+    restart: unless-stopped
+    # Nødvendigt: ellers ser unhole kun Dockers egen adresse og ikke enhedernes IP og MAC
+    network_mode: host
+    environment:
+      TZ: Europe/Copenhagen
+      # UNHOLE_PASSWORD: "..."   # ellers laves en i data/password
+    volumes:
+      - ./data:/data

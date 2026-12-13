@@ -1,0 +1,66 @@
+# unhole
+
+En lille DNS-blokering oven på Unbound. Samme idé som Pi-hole, men i én Python-fil uden afhængigheder.
+
+```
+enheder ──► unhole (port 53) ──► Unbound (127.0.0.1:5335) ──► rodserverne
+            lister, regler, grupper, statistik
+```
+
+- **Én enhed er én klient.** Adresser med samme MAC-adresse samles, så skiftende IPv6-adresser ikke fylder listen.
+- **Unbound er indbygget.** unhole starter Unbound, genstarter den, hvis den stopper, og prøver igen, hvis den
+  ikke er klar. Der bruges en ny TCP-forbindelse hver gang, så en lukket forbindelse ikke giver fejl.
+- **Lidt hukommelse.** 2 mio. domæner fylder 19 MB.
+- **Svarer kun eget netværk:** private adresser, enheder på samme net og det, der står i `allow_from`.
+
+## Prøv den ved siden af Pi-hole
+
+Brug en ny maskine eller LXC/VM med Docker på samme netværk som enhederne. Port 53, 5335 og 8080 skal være ledige.
+
+```bash
+docker compose build
+docker compose run --rm unhole --import-pihole http://10.10.1.1
+docker compose up -d
+docker compose logs -f
+```
+
+Importen læser kun fra Pi-hole. Den **erstatter** lister, regler, grupper, klienter og lokale navne i unhole, også det,
+du selv har ændret. Har Pi-hole en adgangskode, så tilføj `-e PIHOLE_PASSWORD=...` efter `--rm`.
+Genstart med `docker compose restart` efter en import.
+
+Første gang hentes listerne af sig selv. Indtil da virker DNS, men kun dine egne regler blokerer.
+
+Websiden ligger på `http://<maskinen>:8080`. Brugernavnet er ligegyldigt, og adgangskoden ligger i `data/password`.
+Siden bruger almindelig HTTP, så genbrug ikke en adgangskode fra andre steder.
+
+Test fra en pc, før du ændrer noget i OPNsense:
+
+```powershell
+nslookup doubleclick.net <unholes IP>
+```
+
+## Indstillinger
+
+Alt ligger i `data/config.json`. Genstart efter ændringer.
+
+| Felt | |
+|---|---|
+| `lists` | `{"url", "type": "block"/"allow", "enabled", "groups"}`. Hosts-filer, domænelister og `\|\|domæne^` |
+| `domains` | `{"domain", "action": "allow"/"deny", "kind": "exact"/"regex", "enabled", "groups"}`. Tilladt vinder altid |
+| `groups` | Navne. Den første gælder for klienter, der ikke er nævnt |
+| `clients` | MAC-adresse, IP eller net → grupper |
+| `hosts`, `cnames` | Lokale navne som i Pi-hole: `"10.10.1.19 pc.lan pc"` og `"web.lan,pc.lan"` |
+| `update_hour` | Klokketime, hvor listerne hentes |
+| `retention_days` | Dage med statistik |
+| `allow_from` | Ekstra net, der må spørge, fx `["10.20.0.0/16"]` |
+
+## Det kan den ikke
+
+DHCP, redigering af lister og grupper på websiden, flere servere i synk og Pi-holes `;querytype=`-regler.
+
+## Test
+
+```bash
+python3 tests/test_unhole.py   # kræver kun Python
+bash tests/linux.sh            # bygger billedet og tester mod rigtig Unbound, kræver docker og jq
+```

@@ -1,0 +1,445 @@
+#!/usr/bin/env python3
+"""Tests af unhole mod en falsk Unbound. Kræver ikke netværk, Unbound eller root."""
+import asyncio
+import base64
+import functools
+import http.server
+import json
+import os
+import socket
+import struct
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import unhole  # noqa: E402
+
+PC, TV = "f8:e4:3b:00:00:01", "04:b9:e3:00:00:02"
+
+
+def query(name, qtype=1, qid=0x1234, edns=False, name_bytes=None):
+    out = struct.pack("!6H", qid, 0x0100, 1, 0, 0, int(edns)) + (name_bytes or unhole.write_name(name))
+    out += struct.pack("!2H", qtype, 1)
+    return out + (b"\0" + struct.pack("!HHIH", 41, 1232, 0, 0) if edns else b"")
+
+
+def parse(reply):
+    """(rcode, [(type, rdata)])"""
+    _id, flags, qd, an, _ns, _ar = struct.unpack_from("!6H", reply)
+    pos, out = 12, []
+    for _ in range(qd):
+        pos = unhole.read_name(reply, pos)[1] + 4
+    for _ in range(an):
+        pos = unhole.read_name(reply, pos)[1]
+        rtype, _c, _t, n = struct.unpack_from("!HHIH", reply, pos)
+        out.append((rtype, reply[pos + 10:pos + 10 + n]))
+        pos += 10 + n
+    return flags & 15, out
+
+
+class FakeUnbound(asyncio.DatagramProtocol):
+    """Svarer 192.0.2.1 på alt. alias.test er en CNAME til et sporingsdomæne."""
+
+    def __init__(self):
+        self.asked = []
+
+    def connection_made(self, transport):
+        self.transport = transport
+
+    def build(self, data):
+        q = unhole.parse_query(data)
+        self.asked.append(q.name)
+        answers = [(q.name, 1, 60, b"\xc0\0\2\1")]
+        if q.name == "alias.test":
+            answers.insert(0, (q.name, 5, 60, unhole.write_name("tracker.example")))
+        return unhole.make_reply(data, q, 0, answers)
+
+    def datagram_received(self, data, addr):
+        self.transport.sendto(self.build(data), addr)
+
+    async def tcp(self, reader, writer):
+        n = struct.unpack("!H", await reader.readexactly(2))[0]
+        reply = self.build(await reader.readexactly(n))
+        writer.write(struct.pack("!H", len(reply)) + reply)
+        writer.close()
+
+
+def free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def aio(fn):
+    @functools.wraps(fn)
+    def run(self):
+        loop = asyncio.SelectorEventLoop()
+        try:
+            loop.run_until_complete(asyncio.wait_for(fn(self), 20))
+        finally:
+            loop.close()
+    return run
+
+
+class Base(unittest.TestCase):
+    config = {}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self.tmp.cleanup)
+        self.cfg = unhole.Config(self.tmp.name)
+        self.cfg.data.update(lists=[], **self.config)
+
+    def gravity(self, *lists):
+        """Byg en rigtig blokeringsfil ud fra (tekst, ekstra felter)."""
+        self.cfg.data["lists"] = [dict(extra, url="http://x/%d" % i) for i, (_t, extra) in enumerate(lists)]
+        texts = {"http://x/%d" % i: t for i, (t, _e) in enumerate(lists)}
+        real, unhole.download = unhole.download, lambda url, base: (texts[url], "hentet")
+        try:
+            self.assertTrue(unhole.build_gravity(self.cfg))
+        finally:
+            unhole.download = real
+        return unhole.Gravity(os.path.join(self.tmp.name, "gravity.bin"))
+
+
+class Packets(unittest.TestCase):
+    def test_bad_packets_raise_dnserror(self):
+        loop = b"\0\1\1\0\0\1\0\0\0\0\0\0\xc0\x0c\0\1\0\1"
+        for bad in (b"", b"\0" * 11, loop, query("a.dk")[:-3], query("", name_bytes=b"\x3fabc")):
+            with self.assertRaises(unhole.DNSError):
+                unhole.parse_query(bad)
+
+    def test_random_garbage_never_crashes(self):
+        for _ in range(3000):
+            data = b"\0\1\1\0\0\1\0\1\0\0\0\0" + os.urandom(40)
+            try:
+                unhole.parse_query(data)
+            except unhole.DNSError:
+                pass
+            unhole.cname_targets(data)
+
+    def test_names_round_trip_in_lower_case(self):
+        self.assertEqual(unhole.parse_query(query("WwW.Eksempel.DK")).name, "www.eksempel.dk")
+
+    def test_reverse(self):
+        self.assertEqual(unhole.reverse_ip("19.1.10.10.in-addr.arpa"), "10.10.1.19")
+        self.assertEqual(unhole.reverse_ip("1." + "0." * 27 + "8.e.f.ip6.arpa"[0:0] + "0.0.0.0.ip6.arpa"), "::1")
+        self.assertIsNone(unhole.reverse_ip("1.10.in-addr.arpa"))
+
+
+class Lists(Base):
+    def test_formats(self):
+        text = """# kommentar
+        ! kommentar
+        0.0.0.0 ads.example.com tracker.example.com # bemærkning
+        127.0.0.1 localhost
+        ::1 ip6-localhost
+        Plain.Example.net
+        *.wild.example
+        ||abp.example^
+        ||abp2.example^$important
+        ||betinget.example^$third-party
+        @@||god.example^
+        https://phish.example/sti
+        1.2.3.4
+        <html>fejlside</html>"""
+        self.assertEqual(list(unhole.parse_list(text)), [
+            ("=", "ads.example.com"), ("=", "tracker.example.com"), ("=", "plain.example.net"),
+            ("*", "wild.example"), ("*", "abp.example"), ("*", "abp2.example"), ("@", "god.example")])
+
+    def test_gravity_exact_tree_and_groups(self):
+        self.cfg.data["groups"] = ["Default", "TV"]
+        g = self.gravity(("a.example\nfaelles.example", {}), ("||b.example^\nfaelles.example", {"groups": ["TV"]}))
+        p = unhole.Policy(self.cfg, g)
+        self.assertEqual(g.n, 3)
+        self.assertEqual(p.decide("a.example", 1), "liste")
+        self.assertIsNone(p.decide("sub.a.example", 1), "hosts-lister gælder kun det præcise navn")
+        self.assertIsNone(p.decide("a.example", 2))
+        self.assertEqual(p.decide("x.y.b.example", 2), "liste")
+        self.assertIsNone(p.decide("notb.example", 2))
+        self.assertTrue(p.decide("faelles.example", 1) and p.decide("faelles.example", 2))
+
+    def test_list_exceptions_and_allow_lists(self):
+        g = self.gravity(("||a.example^\n@@||ok.a.example^\nb.example", {}), ("b.example", {"type": "allow"}))
+        p = unhole.Policy(self.cfg, g)
+        self.assertEqual(p.decide("a.example", 1), "liste")
+        self.assertEqual(p.decide("x.ok.a.example", 1), "")
+        self.assertEqual(p.decide("b.example", 1), "")
+
+    def test_empty_result_keeps_old_file(self):
+        self.gravity(("a.example", {}))
+        self.cfg.data["lists"] = [{"url": "ftp://nej"}]
+        self.assertFalse(unhole.build_gravity(self.cfg))
+        self.assertEqual(unhole.Gravity(os.path.join(self.tmp.name, "gravity.bin")).n, 1)
+
+    def test_download_keeps_old_list_on_error(self):
+        state = {"code": 200, "body": b"a.example\n"}
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                code = 304 if state["code"] == 200 and self.headers.get("If-None-Match") == "x" else state["code"]
+                self.send_response(code)
+                if code == 200:
+                    self.send_header("ETag", state.get("etag", "x"))
+                self.end_headers()
+                if code != 304:
+                    self.wfile.write(state["body"])
+
+            def log_message(self, *a):
+                pass
+        web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=web.serve_forever, daemon=True).start()
+        self.addCleanup(web.server_close)
+        self.addCleanup(web.shutdown)
+        url, base = "http://127.0.0.1:%d/" % web.server_port, os.path.join(self.tmp.name, "l")
+        self.assertEqual(unhole.download(url, base), ("a.example\n", "hentet"))
+        self.assertEqual(unhole.download(url, base), ("a.example\n", "uændret"))
+        state["code"] = 500
+        self.assertEqual(unhole.download(url, base), ("a.example\n", "HTTP 500, bruger den gamle"))
+        with open(base + ".json", "w") as f:
+            f.write("{}")
+        state.update(code=200, body=b"<html>vedligeholdelse</html>")
+        self.assertEqual(unhole.download(url, base)[0], "a.example\n")
+
+
+class Rules(Base):
+    def policy(self, *domains, **extra):
+        self.cfg.data.update(domains=list(domains), **extra)
+        return unhole.Policy(self.cfg, unhole.Gravity("findes-ikke"))
+
+    def test_simple_regex_becomes_tree(self):
+        for rx in (r"(^|\.)ads\-1\.example\.com$", r"(\.|^)ads\-1\.example\.com$", r"^(.+\.)??ads-1\.example\.com$"):
+            p = self.policy({"domain": rx, "action": "deny", "kind": "regex"})
+            self.assertEqual(p.regex["deny"], [], rx)
+            self.assertTrue(p.decide("ads-1.example.com", 1) and p.decide("x.ads-1.example.com", 1))
+            self.assertIsNone(p.decide("xads-1.example.com", 1))
+
+    def test_other_regexes(self):
+        p = self.policy({"domain": r"^adse?rv(er?|ice)?s?[0-9]*[-.]", "action": "deny", "kind": "regex"},
+                        {"domain": r"^x[[:digit:]]+\.", "action": "deny", "kind": "regex"},
+                        {"domain": "(", "action": "deny", "kind": "regex"})
+        self.assertTrue(p.decide("adserver3.example", 1) and p.decide("x12.example", 1))
+        self.assertIsNone(p.decide("www.adserver.example", 1))
+        self.assertEqual(len(p.bad), 1)
+
+    def test_allow_beats_deny(self):
+        p = self.policy({"domain": r"(^|\.)example\.com$", "action": "deny", "kind": "regex"},
+                        {"domain": "ok.example.com", "action": "allow"})
+        self.assertTrue(p.decide("example.com", 1))
+        self.assertEqual(p.decide("ok.example.com", 1), "")
+
+    def test_client_groups_by_mac_and_network(self):
+        p = self.policy(groups=["Default", "TV"], clients={TV.upper(): ["TV"], "10.0.0.0/24": ["Default", "TV"]})
+        self.assertEqual(p.client_mask("10.0.0.9", TV), 2)
+        self.assertEqual(p.client_mask("10.0.0.9", None), 3)
+        self.assertEqual(p.client_mask("fe80::1", PC), 1)
+
+
+class NeighbourTests(unittest.TestCase):
+    def test_one_device_many_addresses(self):
+        n = unhole.Neighbours()
+        n.table = n.parse("10.10.1.19 dev ens18 lladdr %s REACHABLE\nfe80::8cbf dev ens18 lladdr %s STALE\n"
+                          "fe80::1 dev ens18 lladdr %s router REACHABLE\n10.10.1.50 dev ens18 FAILED\n" % (PC, PC.upper(), TV))
+        self.assertEqual(n.table, {"10.10.1.19": PC, "fe80::8cbf": PC, "fe80::1": TV})
+        self.assertEqual(n.name("fe80::8cbf", {"10.10.1.19": "pc.lan"}), "pc.lan")
+        self.assertIsNone(n.name("fe80::1", {"10.10.1.19": "pc.lan"}))
+
+
+class ServerTests(Base):
+    config = {"domains": [{"domain": "ads.example", "action": "deny"}, {"domain": "tracker.example", "action": "deny"}],
+              "hosts": ["10.10.1.19 pc.lan pc", "fd00::19 pc.lan pc"], "cnames": ["web.lan,pc.lan"]}
+
+    async def server(self, unbound=True):
+        loop = asyncio.get_running_loop()
+        self.up_port, self.port = free_port(), free_port()
+        self.fake = FakeUnbound()
+        if unbound:
+            await self.start_fake()
+        self.stats = unhole.Stats(os.path.join(self.tmp.name, "stats.db"), 7)
+        self.addCleanup(self.stats.stop)
+        neighbours = unhole.Neighbours()
+        neighbours.read = lambda: ""
+        neighbours.table = {"10.10.1.19": PC, "2001:db8::1": PC, "2001:db8::2": TV}
+        self.s = unhole.Server(self.cfg, self.stats, unhole.Upstream("127.0.0.1", self.up_port, 2), neighbours)
+        await self.s.start(self.port, ("127.0.0.1",))
+        self.assertIs(self.s.loop, loop)
+
+    async def start_fake(self):
+        loop = asyncio.get_running_loop()
+        await loop.create_datagram_endpoint(lambda: self.fake, local_addr=("127.0.0.1", self.up_port))
+        self.fake_tcp = await asyncio.start_server(self.fake.tcp, "127.0.0.1", self.up_port)
+
+    async def ask(self, name, qtype=1, ip="127.0.0.1", **kw):
+        return parse(await self.s.answer(query(name, qtype, **kw), ip, False))
+
+    @aio
+    async def test_real_udp_and_tcp(self):
+        await self.server()
+        loop = asyncio.get_running_loop()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as c:
+            c.setblocking(False)
+            c.connect(("127.0.0.1", self.port))
+            c.send(query("www.example", qid=77))
+            reply = await asyncio.wait_for(loop.sock_recv(c, 4096), 5)
+        self.assertEqual(reply[:2], b"\0\x4d")
+        self.assertEqual(parse(reply), (0, [(1, b"\xc0\0\2\1")]))
+        r, w = await asyncio.open_connection("127.0.0.1", self.port)
+        for name, ip in (("www.example", b"\xc0\0\2\1"), ("ads.example", b"\0" * 4)):   # samme forbindelse to gange
+            w.write(struct.pack("!H", len(query(name))) + query(name))
+            size = struct.unpack("!H", await r.readexactly(2))[0]
+            self.assertEqual(parse(await r.readexactly(size)), (0, [(1, ip)]))
+        w.close()
+
+    @aio
+    async def test_blocking(self):
+        await self.server()
+        self.assertEqual(await self.ask("ads.example"), (0, [(1, b"\0" * 4)]))
+        self.assertEqual(await self.ask("ads.example", 28, edns=True), (0, [(28, b"\0" * 16)]))
+        self.assertEqual(await self.ask("ads.example", 65), (0, []))
+        self.assertEqual(self.fake.asked, [], "blokerede navne må ikke sendes videre")
+        self.assertEqual(await self.ask("alias.test"), (0, [(1, b"\0" * 4)]), "sporing bag alias")
+        self.s.paused_until = time.time() + 60
+        self.assertEqual((await self.ask("ads.example"))[1], [(1, b"\xc0\0\2\1")])
+
+    @aio
+    async def test_local_names(self):
+        await self.server()
+        self.assertEqual(await self.ask("PC.lan"), (0, [(1, bytes([10, 10, 1, 19]))]))
+        self.assertEqual([t for t, _ in (await self.ask("web.lan", 28))[1]], [5, 28])
+        self.assertEqual(await self.ask("pc.lan", 65), (0, []))
+        self.assertEqual((await self.ask("use-application-dns.net"))[0], 3)
+        ptr = lambda ip: unhole.ipaddress.ip_address(ip).reverse_pointer
+        name = (12, unhole.write_name("pc.lan"))
+        self.assertEqual(await self.ask(ptr("10.10.1.19"), 12), (0, [name]))
+        self.assertEqual(await self.ask(ptr("2001:db8::1"), 12), (0, [name]), "skiftende IPv6 navngives via MAC")
+        self.assertEqual(await self.ask(ptr("2001:db8::2"), 12), (3, []), "kendt enhed uden navn: spørg ikke udenfor")
+        self.assertEqual(self.fake.asked, [])
+
+    @aio
+    async def test_only_own_network(self):
+        await self.server()
+        self.assertIsNone(await self.s.answer(query("a.dk"), "8.8.8.8", False))
+        self.assertIsNone(await self.s.answer(query("a.dk"), "2a00::1", False))
+        self.assertEqual((await self.ask("a.dk", ip="2001:db8::1"))[0], 0)
+        self.assertEqual((await self.ask("a.dk", ip="fe80::1%eth0"))[0], 0)
+        self.assertEqual((await self.ask("a.dk", ip="::ffff:10.1.1.1"))[0], 0)
+
+    @aio
+    async def test_bad_input(self):
+        await self.server()
+        self.assertIsNone(await self.s.answer(b"kort", "127.0.0.1", False))
+        self.assertEqual((await self.s.answer(b"\0\1\1\0\0\2" + b"\0" * 6, "127.0.0.1", False))[3] & 15, 1)
+        self.assertEqual((await self.s.answer(b"\0\1\x28\0\0\1" + b"\0" * 6, "127.0.0.1", False))[3] & 15, 4)
+
+    @aio
+    async def test_waits_for_unbound_to_start(self):
+        """Netop fejlen fra Pi-hole: Unbound er ikke klar, når det første opslag kommer."""
+        await self.server(unbound=False)
+        waiting = [asyncio.ensure_future(self.ask("n%d.example" % i)) for i in range(20)]
+        await asyncio.sleep(0.6)
+        await self.start_fake()
+        for rcode, answers in await asyncio.gather(*waiting):
+            self.assertEqual((rcode, len(answers)), (0, 1))
+
+    @aio
+    async def test_unbound_gone_gives_servfail(self):
+        await self.server(unbound=False)
+        self.assertEqual(await self.ask("a.example"), (2, []))
+        self.assertEqual(self.s.upstream.pending, {})
+
+    @aio
+    async def test_stats_merge_by_mac(self):
+        await self.server()
+        for ip in ("10.10.1.19", "2001:db8::1", "2001:db8::1", "2001:db8::2"):
+            await self.ask("ads.example" if ip.endswith("2") else "a.example", ip=ip)
+        self.stats.stop()
+        out = self.stats.summary(24, self.s.name_of)
+        self.assertEqual([(c["name"], c["total"], c["blocked"], len(c["ips"])) for c in out["clients"]],
+                         [("pc.lan", 3, 0, 2), ("2001:db8::2", 1, 1, 1)])
+        self.assertEqual((out["total"], out["blocked"], len(out["series"]), out["series"][-1]["total"] > 0), (4, 1, 24, True))
+        self.assertEqual([q["name"] for q in self.stats.recent(self.s.name_of, "ads")], ["ads.example"])
+        self.assertEqual(self.stats.recent(self.s.name_of, "%"), [])
+
+    @aio
+    async def test_web(self):
+        await self.server()
+        web = unhole.ThreadingHTTPServer(("127.0.0.1", 0), unhole.make_web(self.s, "hemmelig"))
+        threading.Thread(target=web.serve_forever, daemon=True).start()
+        self.addCleanup(web.server_close)
+        self.addCleanup(web.shutdown)
+
+        def call(path, body=None, password="hemmelig", header=True):
+            r = urllib.request.Request("http://127.0.0.1:%d%s" % (web.server_port, path),
+                                       data=None if body is None else json.dumps(body).encode())
+            if password:
+                r.add_header("Authorization", "Basic " + base64.b64encode(("x:" + password).encode()).decode())
+            if header:
+                r.add_header("X-Unhole", "1")
+            try:
+                with urllib.request.urlopen(r, timeout=5) as f:
+                    return f.status, f.read()
+            except urllib.error.HTTPError as e:
+                return e.code, e.read()
+        run = lambda *a, **k: asyncio.get_running_loop().run_in_executor(None, functools.partial(call, *a, **k))
+        self.assertEqual((await run("/", password=None))[0], 401)
+        self.assertEqual((await run("/api/summary", password="forkert"))[0], 401)
+        self.assertIn(b"unhole", (await run("/"))[1])
+        self.assertEqual((await run("/api/summary"))[0], 200)
+        self.assertEqual((await run("/../unhole.py"))[0], 404)
+        self.assertEqual((await run("/api/domain", {"domain": "ads.example", "action": "allow"}, header=False))[0], 403)
+        self.assertEqual((await run("/api/domain", {"domain": "<b>", "action": "allow"}))[0], 400)
+        self.assertEqual((await run("/api/pause", []))[0], 400)
+        self.assertEqual((await self.ask("ads.example"))[1], [(1, b"\0" * 4)])
+        self.assertEqual(await run("/api/domain", {"domain": "ads.example", "action": "allow"}), (200, b'{"ok": true}'))
+        self.assertEqual((await self.ask("ads.example"))[1], [(1, b"\xc0\0\2\1")])
+        self.assertIn("allow", [d["action"] for d in unhole.Config(self.tmp.name)["domains"]])
+
+
+class PasswordTests(Base):
+    def test_generated_once_and_never_empty(self):
+        password = unhole.load_password(self.cfg)
+        self.assertGreater(len(password), 10)
+        self.assertEqual(unhole.load_password(self.cfg), password)
+        open(os.path.join(self.tmp.name, "password"), "w").close()
+        with self.assertRaises(SystemExit):
+            unhole.load_password(self.cfg)
+
+
+class ImportTests(Base):
+    def test_import(self):
+        api = {"groups": {"groups": [{"id": 0, "name": "Default", "enabled": True}, {"id": 3, "name": "TV", "enabled": True},
+                                     {"id": 4, "name": "Fra", "enabled": False}]},
+               "lists": {"lists": [{"address": "http://l", "type": "block", "enabled": True, "groups": [0, 3, 4]}]},
+               "domains": {"domains": [{"domain": "a.dk", "type": "deny", "kind": "exact", "enabled": True, "groups": [3]},
+                                       {"domain": "x;querytype=A", "type": "deny", "kind": "regex", "enabled": True, "groups": [0]}]},
+               "clients": {"clients": [{"client": TV.upper(), "groups": [3]}]},
+               "config/dns": {"config": {"dns": {"hosts": ["10.0.0.1 a.lan a"], "cnameRecords": ["b.lan,a.lan"]}}}}
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(api[self.path[5:]]).encode())
+
+            def log_message(self, *a):
+                pass
+        web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=web.serve_forever, daemon=True).start()
+        self.addCleanup(web.server_close)
+        self.addCleanup(web.shutdown)
+        unhole.import_pihole(self.cfg, "http://127.0.0.1:%d/admin/" % web.server_port)
+        cfg = unhole.Config(self.tmp.name)
+        self.assertEqual(cfg["lists"][0]["groups"], ["Default", "TV"])
+        self.assertEqual(len(cfg["domains"]), 1)
+        p = unhole.Policy(cfg, unhole.Gravity("findes-ikke"))
+        self.assertEqual(p.decide("a.dk", p.client_mask("10.0.0.9", TV)), "domæne")
+        self.assertIsNone(p.decide("a.dk", p.client_mask("10.0.0.9", PC)))
+
+
+if __name__ == "__main__":
+    unittest.main(warnings="ignore")

@@ -1,0 +1,1207 @@
+#!/usr/bin/env python3
+"""unhole - en lille DNS-blokering oven på Unbound.
+
+Ét program, som tager imod DNS fra netværket, blokerer ud fra lister og regler, sender resten til en
+Unbound, det selv starter og holder i live, og viser statistik på en webside.
+
+  unhole.py                      kør serveren
+  unhole.py --import-pihole URL  hent lister, regler, grupper, klienter og lokale navne fra en Pi-hole v6
+  unhole.py --update             hent listerne igen og byg blokeringsfilen
+
+Kræver kun Python 3.10+ og Unbound.
+"""
+import argparse
+import array
+import asyncio
+import base64
+import bisect
+import collections
+import datetime
+import functools
+import hashlib
+import hmac
+import ipaddress
+import json
+import logging
+import mmap
+import os
+import queue
+import re
+import secrets
+import signal
+import socket
+import sqlite3
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+log = logging.getLogger("unhole")
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+DEFAULTS = {
+    "dns_port": 53,
+    "web_port": 8080,
+    "upstream_port": 5335,
+    "update_hour": 4,
+    "retention_days": 7,
+    "allow_from": [],
+    "groups": ["Default"],
+    "lists": [{"url": "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"}],
+    "domains": [],
+    "clients": {},
+    "hosts": [],
+    "cnames": [],
+}
+
+A, CNAME, PTR, AAAA, OPT = 1, 5, 12, 28, 41
+NOERROR, FORMERR, SERVFAIL, NXDOMAIN, NOTIMP = 0, 1, 2, 3, 4
+TYPES = {1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 12: "PTR", 15: "MX", 16: "TXT", 28: "AAAA", 33: "SRV",
+         43: "DS", 48: "DNSKEY", 64: "SVCB", 65: "HTTPS", 255: "ANY"}
+BLOCK_TTL = 2
+LOCAL_TTL = 60
+
+# Navne, som browsere og iPhones bruger til at afgøre, om de må gå uden om netværkets DNS
+BYPASS_NXDOMAIN = {"use-application-dns.net", "mask.icloud.com", "mask-h2.icloud.com"}
+BYPASS_NODATA = "resolver.arpa"
+
+
+# --- DNS-pakker -------------------------------------------------------------
+
+class DNSError(Exception):
+    pass
+
+
+def read_name(buf, pos):
+    """Læser et navn (også komprimeret). Returnerer (navn med små bogstaver, næste position)."""
+    labels, end, total = [], None, 0
+    for _ in range(128):
+        if pos >= len(buf):
+            raise DNSError("navn går ud over pakken")
+        n = buf[pos]
+        if n & 0xC0 == 0xC0:
+            if pos + 1 >= len(buf):
+                raise DNSError("afkortet pointer")
+            if end is None:
+                end = pos + 2
+            pos = (n & 0x3F) << 8 | buf[pos + 1]
+            continue
+        if n & 0xC0:
+            raise DNSError("ukendt label-type")
+        pos += 1
+        if n == 0:
+            return ".".join(labels), pos if end is None else end
+        total += n + 1
+        if pos + n > len(buf) or total > 254:
+            raise DNSError("ugyldigt navn")
+        labels.append(buf[pos:pos + n].decode("latin-1").lower())
+        pos += n
+    raise DNSError("for mange labels eller pointere i ring")
+
+
+def write_name(name):
+    out = b""
+    for label in name.split(".") if name else []:
+        raw = label.encode("latin-1")
+        if not 0 < len(raw) < 64:
+            raise DNSError("ugyldig label")
+        out += bytes([len(raw)]) + raw
+    return out + b"\0"
+
+
+Query = collections.namedtuple("Query", "id flags name qtype qclass qend edns")
+
+
+def parse_query(buf):
+    if len(buf) < 12:
+        raise DNSError("for kort")
+    qid, flags, qd, _an, _ns, ar = struct.unpack_from("!6H", buf)
+    if qd != 1:
+        raise DNSError("skal have netop ét spørgsmål")
+    name, pos = read_name(buf, 12)
+    if pos + 4 > len(buf):
+        raise DNSError("afkortet spørgsmål")
+    qtype, qclass = struct.unpack_from("!2H", buf, pos)
+    pos += 4
+    edns = ar > 0 and buf[pos:pos + 3] == b"\0\0\x29"
+    return Query(qid, flags, name, qtype, qclass, pos, edns)
+
+
+def make_reply(buf, q, rcode=NOERROR, answers=()):
+    """Bygger et svar på forespørgslen. answers er (navn, type, ttl, rdata)."""
+    flags = 0x8080 | (q.flags & 0x7900) | rcode
+    body = b"".join(
+        (b"\xc0\x0c" if name == q.name else write_name(name))
+        + struct.pack("!HHIH", rtype, 1, ttl, len(rdata)) + rdata
+        for name, rtype, ttl, rdata in answers)
+    opt = b"\0" + struct.pack("!HHIH", OPT, 1232, 0, 0) if q.edns else b""
+    return (struct.pack("!6H", q.id, flags, 1, len(answers), 0, 1 if opt else 0)
+            + bytes(buf[12:q.qend]) + body + opt)
+
+
+def error_reply(buf, rcode):
+    qid, flags = struct.unpack_from("!2H", buf)
+    return struct.pack("!6H", qid, 0x8080 | (flags & 0x7900) | rcode, 0, 0, 0, 0)
+
+
+def cname_targets(buf):
+    """Alle CNAME-mål i et svar, så sporing skjult bag et alias også bliver fundet."""
+    out = []
+    try:
+        qd, an = struct.unpack_from("!2H", buf, 4)
+        pos = 12
+        for _ in range(qd):
+            pos = read_name(buf, pos)[1] + 4
+        for _ in range(an):
+            pos = read_name(buf, pos)[1]
+            rtype, _cls, _ttl, rdlen = struct.unpack_from("!HHIH", buf, pos)
+            pos += 10
+            if rtype == CNAME:
+                out.append(read_name(buf, pos)[0])
+            pos += rdlen
+    except (DNSError, struct.error):
+        pass
+    return out
+
+
+def reverse_ip(name):
+    """IP-adressen i et PTR-navn, eller None."""
+    try:
+        if name.endswith(".in-addr.arpa"):
+            parts = name[:-13].split(".")
+            return str(ipaddress.IPv4Address(".".join(reversed(parts)))) if len(parts) == 4 else None
+        if name.endswith(".ip6.arpa"):
+            nibbles = name[:-9].split(".")
+            if len(nibbles) == 32:
+                return str(ipaddress.IPv6Address(bytes.fromhex("".join(reversed(nibbles)))))
+    except ValueError:
+        pass
+    return None
+
+
+def clean_ip(ip):
+    ip = ip.split("%")[0]
+    return ip[7:] if ip.startswith("::ffff:") and "." in ip else ip
+
+
+# --- Konfiguration ----------------------------------------------------------
+
+class Config:
+    def __init__(self, data_dir):
+        self.dir = data_dir
+        self.path = os.path.join(data_dir, "config.json")
+        self.lock = threading.RLock()
+        os.makedirs(data_dir, exist_ok=True)
+        self.data = json.loads(json.dumps(DEFAULTS))
+        if os.path.exists(self.path):
+            with open(self.path, encoding="utf-8") as f:
+                self.data.update(json.load(f))
+        else:
+            self.save()
+
+    def __getitem__(self, key):
+        return self.data[key]
+
+    def save(self):
+        with self.lock:
+            write_atomic(self.path, json.dumps(self.data, indent=2, ensure_ascii=False).encode("utf-8"))
+
+
+def write_atomic(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def group_mask(groups, names):
+    """Grupper som bit-maske. Ingen angivelse betyder den første gruppe."""
+    if groups is None:
+        return 1
+    return sum(1 << i for i, name in enumerate(names) if name in groups)
+
+
+# --- Lister -----------------------------------------------------------------
+
+DOMAIN_RE = re.compile(r"(?=.{4,253}$)(?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\.)+[a-z][a-z0-9-]{0,61}[a-z0-9]$")
+LOCAL_NAMES = {"localhost.localdomain", "ip6-localhost", "local"}
+EXACT, TREE, ALLOW = "=", "*", "@"
+
+
+def parse_list(text):
+    """Giver (slags, domæne) for hosts-filer, rene domænelister og ||domæne^-lister."""
+    for line in text.splitlines():
+        line = line.strip().lower()
+        if not line or line[0] in "#![":
+            continue
+        if line.startswith(("||", "@@||")):
+            kind = ALLOW if line[0] == "@" else TREE
+            domain, sep, rest = line.lstrip("@|").partition("^")
+            # Regler med betingelser ($third-party o.l.) kan ikke afgøres i DNS
+            if sep and rest in ("", "$important") and DOMAIN_RE.match(domain):
+                yield kind, domain
+            continue
+        words = line.split("#", 1)[0].split()
+        if len(words) > 1:
+            try:
+                ipaddress.ip_address(words[0])
+            except ValueError:
+                continue
+            words = words[1:]
+        for word in words:
+            kind = EXACT
+            if word.startswith("*."):
+                kind, word = TREE, word[2:]
+            word = word.rstrip(".")
+            if word not in LOCAL_NAMES and DOMAIN_RE.match(word):
+                yield kind, word
+
+
+def key(kind, domain):
+    return int.from_bytes(hashlib.blake2b((kind + domain).encode("latin-1", "replace"), digest_size=8).digest(), "big")
+
+
+def download(url, cache_base, timeout=60, limit=300 << 20):
+    """Henter en liste. Ved fejl bruges den sidst hentede udgave. Returnerer (tekst, status)."""
+    if not url.startswith(("http://", "https://")):
+        return None, "kun http og https er tilladt"
+    body, meta = cache_base + ".txt", cache_base + ".json"
+    old = None
+    headers = {"User-Agent": "unhole"}
+    if os.path.exists(body):
+        with open(body, encoding="utf-8", errors="replace") as f:
+            old = f.read()
+        try:
+            with open(meta, encoding="utf-8") as f:
+                headers.update(json.load(f))
+        except (OSError, ValueError):
+            pass
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as r:
+            raw = r.read(limit + 1)
+            if len(raw) > limit:
+                raise ValueError("listen er for stor")
+            text = raw.decode("utf-8", "replace")
+            # En tom side eller en fejlside må ikke slette en god liste
+            if old and next(parse_list(text), None) is None and next(parse_list(old), None) is not None:
+                return old, "ny udgave var tom, bruger den gamle"
+            tags = {"If-None-Match": r.headers.get("ETag"), "If-Modified-Since": r.headers.get("Last-Modified")}
+        write_atomic(body, text.encode("utf-8"))
+        write_atomic(meta, json.dumps({k: v for k, v in tags.items() if v}).encode())
+        return text, "hentet"
+    except urllib.error.HTTPError as e:
+        if e.code == 304 and old is not None:
+            return old, "uændret"
+        error = "HTTP %d" % e.code
+    except (OSError, ValueError) as e:
+        error = str(e)
+    return old, error + (", bruger den gamle" if old is not None else "")
+
+
+def build_gravity(cfg):
+    """Henter alle lister og skriver gravity.bin: sorterede 8-byte-nøgler plus et gruppe-indeks pr. nøgle.
+
+    Køres i sin egen proces, så hukommelsen fra opbygningen forsvinder igen.
+    """
+    cache = os.path.join(cfg.dir, "lists")
+    os.makedirs(cache, exist_ok=True)
+    masks, mask_index, found, report = [], {}, {}, []
+    for item in cfg["lists"]:
+        if not item.get("enabled", True):
+            continue
+        url = item["url"]
+        mask = group_mask(item.get("groups"), cfg["groups"])
+        text, status = download(url, os.path.join(cache, hashlib.sha256(url.encode()).hexdigest()[:20]))
+        count = 0
+        for kind, domain in parse_list(text or ""):
+            count += 1
+            if item.get("type") == "allow":
+                kind = ALLOW
+            k = key(kind, domain)
+            new = found[k] | mask if k in found else mask
+            # Genbrug samme int-objekt for samme maske
+            found[k] = mask_index.setdefault(new, new)
+        report.append({"url": url, "domains": count, "status": status})
+        log.info("%8d  %s  (%s)", count, url, status)
+    if cfg["lists"] and not found:
+        log.error("Ingen domæner fundet - beholder den gamle blokeringsfil")
+        return False
+    keys = array.array("Q", sorted(found))
+    masks = sorted(set(found.values()))
+    index = {m: i for i, m in enumerate(masks)}
+    refs = array.array("H", (index[found[k]] for k in keys))
+    head = json.dumps({"n": len(keys), "masks": masks, "time": int(time.time()), "lists": report,
+                       "order": sys.byteorder}).encode()
+    head += b" " * (-(len(head) + 8) % 8)
+    write_atomic(os.path.join(cfg.dir, "gravity.bin"),
+                 b"UNHOLE01" + struct.pack("<Q", len(head) + 8)[:8] + head + b"\0" * 8 + keys.tobytes() + refs.tobytes())
+    log.info("%d domæner i blokeringsfilen", len(keys))
+    return True
+
+
+class Gravity:
+    """Læser gravity.bin via mmap, så listerne næsten ikke bruger RAM i Python."""
+
+    def __init__(self, path):
+        self.n, self.info, self.keys, self.refs, self.masks = 0, {"lists": [], "time": 0}, [], [], []
+        if not os.path.exists(path):
+            return
+        # Læses ind i en anonym mmap: filen kan så udskiftes frit, også på Windows
+        with open(path, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            self.map = mmap.mmap(-1, size)
+            while True:
+                block = f.read(1 << 20)
+                if not block:
+                    break
+                self.map.write(block)
+        if self.map[:8] != b"UNHOLE01":
+            raise ValueError("ukendt format i %s" % path)
+        size = struct.unpack("<Q", self.map[8:16])[0]
+        self.info = json.loads(self.map[16:16 + size - 8])
+        self.n, self.masks = self.info["n"], self.info["masks"]
+        start = 16 + size
+        view = memoryview(self.map)
+        self.keys = view[start:start + 8 * self.n].cast("Q")
+        self.refs = view[start + 8 * self.n:start + 10 * self.n].cast("H")
+
+    def mask(self, kind, domain):
+        k = key(kind, domain)
+        i = bisect.bisect_left(self.keys, k)
+        return self.masks[self.refs[i]] if i < self.n and self.keys[i] == k else 0
+
+
+# --- Regler -----------------------------------------------------------------
+
+SIMPLE_REGEX = re.compile(r"^(?:\((?:\^\|\\\.|\\\.\|\^)\)|\^\(\.[+*]\\\.\)\?\??)((?:[a-z0-9_-]|\\[.-])+)\$$", re.I)
+POSIX = {"[:alnum:]": "a-zA-Z0-9", "[:alpha:]": "a-zA-Z", "[:digit:]": "0-9", "[:xdigit:]": "0-9a-fA-F",
+         "[:lower:]": "a-z", "[:upper:]": "A-Z", "[:punct:]": r"!-/:-@\[-`{-~", "[:space:]": r"\s"}
+
+
+def suffixes(name):
+    while name:
+        yield name
+        name = name.partition(".")[2]
+
+
+class Policy:
+    """Alle regler i én uforanderlig pakke. Ved ændringer bygges en ny, og den skiftes ind på én gang."""
+
+    def __init__(self, cfg, gravity):
+        self.gravity = gravity
+        names = cfg["groups"]
+        self.exact = {"allow": {}, "deny": {}}
+        self.tree = {"allow": {}, "deny": {}}
+        self.regex = {"allow": [], "deny": []}
+        self.bad = []
+        for d in cfg["domains"]:
+            if not d.get("enabled", True):
+                continue
+            action, text, mask = d["action"], d["domain"], group_mask(d.get("groups"), names)
+            if d.get("kind", "exact") == "exact":
+                target, text = self.exact[action], text.lower().rstrip(".")
+            else:
+                simple = SIMPLE_REGEX.match(text)
+                if simple:
+                    # "(^|\.)eksempel\.dk$" er bare domænet og alt under det: et opslag i stedet for en regex
+                    target, text = self.tree[action], simple.group(1).replace("\\", "").lower()
+                else:
+                    pattern = text
+                    for posix, py in POSIX.items():
+                        pattern = pattern.replace(posix, py)
+                    try:
+                        self.regex[action].append((re.compile(pattern, re.I), text, mask))
+                    except re.error as e:
+                        self.bad.append("%s: %s" % (text, e))
+                    continue
+            target[text] = target.get(text, 0) | mask
+        self.by_mac, self.by_net = {}, []
+        for who, groups in cfg["clients"].items():
+            mask = group_mask(groups, names)
+            try:
+                self.by_net.append((ipaddress.ip_network(who, strict=False), mask))
+            except ValueError:
+                self.by_mac[who.lower().replace("-", ":")] = mask
+        self.by_net.sort(key=lambda x: -x[0].prefixlen)
+        self.decide = functools.lru_cache(maxsize=20000)(self._decide)
+
+        self.forward, self.reverse, self.alias = {}, {}, {}
+        for line in cfg["hosts"]:
+            ip, *hosts = line.split()
+            addr = ipaddress.ip_address(ip)
+            for host in hosts:
+                self.forward.setdefault(host.lower().rstrip("."), []).append(addr)
+            if hosts:
+                self.reverse.setdefault(str(addr), hosts[0].lower().rstrip("."))
+        for line in cfg["cnames"]:
+            parts = [p.strip().lower().rstrip(".") for p in line.split(",")]
+            for source in parts[:-1] if not parts[-1].isdigit() else parts[:-2]:
+                self.alias[source] = parts[-1] if not parts[-1].isdigit() else parts[-2]
+
+    def client_mask(self, ip, mac):
+        if mac in self.by_mac:
+            return self.by_mac[mac]
+        if self.by_net:
+            addr = ipaddress.ip_address(ip)
+            for net, mask in self.by_net:
+                if addr.version == net.version and addr in net:
+                    return mask
+        return 1
+
+    def _decide(self, name, mask):
+        """None = tilladt, ellers grunden til, at navnet er blokeret. "" = udtrykkeligt tilladt."""
+        for action in ("allow", "deny"):
+            hit = None
+            if self.exact[action].get(name, 0) & mask:
+                hit = "domæne"
+            if hit is None and self.tree[action]:
+                hit = next(("regel: " + s for s in suffixes(name) if self.tree[action].get(s, 0) & mask), None)
+            if hit is None:
+                hit = next(("regex: " + text for rx, text, m in self.regex[action] if m & mask and rx.search(name)), None)
+            if hit is not None:
+                return hit if action == "deny" else ""
+        g = self.gravity
+        if g.n:
+            parents = list(suffixes(name))
+            if any(g.mask(ALLOW, p) & mask for p in parents):
+                return ""
+            if g.mask(EXACT, name) & mask or any(g.mask(TREE, p) & mask for p in parents):
+                return "liste"
+        return None
+
+    def local(self, q, neighbours):
+        """Svar på lokale navne som (rcode, answers), eller None."""
+        name = q.name
+        if name in BYPASS_NXDOMAIN:
+            return NXDOMAIN, []
+        if name == BYPASS_NODATA or name.endswith("." + BYPASS_NODATA):
+            return NOERROR, []
+        if q.qtype == PTR:
+            ip = reverse_ip(name)
+            if ip:
+                host = self.reverse.get(ip) or neighbours.name(ip, self.reverse)
+                if host:
+                    return NOERROR, [(name, PTR, LOCAL_TTL, write_name(host))]
+                # Enheder på eget net kender kun vi: spørg ikke ude i byen
+                if neighbours.mac(ip):
+                    return NXDOMAIN, []
+            return None
+        answers = []
+        for _ in range(8):
+            target = self.alias.get(name)
+            if not target:
+                break
+            answers.append((name, CNAME, LOCAL_TTL, write_name(target)))
+            name = target
+        if name not in self.forward:
+            # Et alias til et navn, vi ikke kender, kan ikke besvares lokalt
+            return None
+        if q.qtype in (A, AAAA):
+            version = 4 if q.qtype == A else 6
+            answers += [(name, q.qtype, LOCAL_TTL, ip.packed) for ip in self.forward[name] if ip.version == version]
+        return NOERROR, answers
+
+
+# --- Klienter ---------------------------------------------------------------
+
+class Neighbours:
+    """Kobler IP-adresser til MAC-adresser, så en enhed med mange IPv6-adresser er én klient."""
+
+    def __init__(self):
+        self.table = {}
+        self.last = -1e9
+        self.job = None
+
+    @staticmethod
+    def parse(text):
+        out = {}
+        for line in text.splitlines():
+            m = re.match(r"(\S+) .*\blladdr ([0-9a-f:]{17})\b", line, re.I)
+            if m:
+                out[clean_ip(m.group(1))] = m.group(2).lower()
+        return out
+
+    def read(self):
+        try:
+            return subprocess.run(["ip", "neigh", "show"], capture_output=True, text=True, timeout=3).stdout
+        except (OSError, subprocess.SubprocessError):
+            return ""
+
+    async def refresh(self, min_age):
+        # Kommer flere forespørgsler fra en ny enhed på én gang, venter de alle på samme opslag
+        if self.job is None and time.monotonic() - self.last >= min_age:
+            self.job = asyncio.ensure_future(self._refresh())
+        if self.job is not None:
+            await asyncio.shield(self.job)
+
+    async def _refresh(self):
+        try:
+            found = await asyncio.get_running_loop().run_in_executor(None, self.read)
+            self.table.update(self.parse(found))
+            while len(self.table) > 20000:
+                self.table.pop(next(iter(self.table)))
+        finally:
+            self.last, self.job = time.monotonic(), None
+
+    def mac(self, ip):
+        return self.table.get(ip)
+
+    def name(self, ip, reverse):
+        """Navnet på enheden, også når navnet kun er kendt for en af dens andre adresser."""
+        mac = self.table.get(ip)
+        if not mac:
+            return None
+        return next((reverse[other] for other, m in list(self.table.items()) if m == mac and other in reverse), None)
+
+
+# --- Statistik --------------------------------------------------------------
+
+class Stats:
+    def __init__(self, path, retention_days):
+        self.path, self.days = path, retention_days
+        self.queue = queue.Queue(maxsize=50000)
+        db = self.connect()
+        db.executescript("""
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS queries(
+                ts REAL, client TEXT, ip TEXT, name TEXT, type INTEGER, status TEXT, reason TEXT, ms REAL);
+            CREATE INDEX IF NOT EXISTS queries_ts ON queries(ts);
+            CREATE TABLE IF NOT EXISTS seen(client TEXT, ip TEXT, ts REAL, PRIMARY KEY(client, ip));
+        """)
+        db.close()
+        self.stopping = False
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def connect(self):
+        db = sqlite3.connect(self.path, timeout=10)
+        db.execute("PRAGMA synchronous=NORMAL")
+        return db
+
+    def add(self, *row):
+        try:
+            self.queue.put_nowait(row)
+        except queue.Full:
+            pass    # DNS er vigtigere end statistik
+
+    def flush(self, db):
+        rows = []
+        while not self.queue.empty():
+            rows.append(self.queue.get_nowait())
+        if rows:
+            with db:
+                db.executemany("INSERT INTO queries VALUES(?,?,?,?,?,?,?,?)", rows)
+                db.executemany("INSERT OR REPLACE INTO seen VALUES(?,?,?)",
+                               {(r[1], r[2]): (r[1], r[2], r[0]) for r in rows}.values())
+
+    def run(self):
+        db, cleaned = self.connect(), 0
+        while not self.stopping:
+            time.sleep(2)
+            try:
+                self.flush(db)
+                if time.time() - cleaned > 3600:
+                    cleaned = time.time()
+                    with db:
+                        db.execute("DELETE FROM queries WHERE ts < ?", (cleaned - self.days * 86400,))
+                        db.execute("DELETE FROM seen WHERE ts < ?", (cleaned - self.days * 86400,))
+            except sqlite3.Error as e:
+                log.error("Statistik: %s", e)
+        self.flush(db)
+        db.close()
+
+    def stop(self):
+        self.stopping = True
+        self.thread.join(5)
+
+    def summary(self, hours, name_of):
+        since = time.time() - hours * 3600
+        db = self.connect()
+        try:
+            total, blocked, errors, ms = db.execute(
+                "SELECT count(*), sum(status='blocked'), sum(status='error'), avg(CASE WHEN status='ok' THEN ms END) "
+                "FROM queries WHERE ts>=?", (since,)).fetchone()
+            step = 3600 if hours <= 48 else 86400 // 4
+            buckets = {b: (n, bl) for b, n, bl in db.execute(
+                "SELECT CAST(ts/? AS INTEGER), count(*), sum(status='blocked') FROM queries WHERE ts>=? GROUP BY 1",
+                (step, since))}
+            now = int(time.time() // step)
+            series = [{"ts": b * step, "total": buckets.get(b, (0, 0))[0], "blocked": buckets.get(b, (0, 0))[1]}
+                      for b in range(now - hours * 3600 // step + 1, now + 1)]
+            ips = collections.defaultdict(list)
+            for client, ip in db.execute("SELECT client, ip FROM seen WHERE ts>=? ORDER BY ts DESC", (since,)):
+                ips[client].append(ip)
+            clients = [{"client": c, "name": name_of(c, ips[c]), "ips": ips[c], "total": n, "blocked": bl}
+                       for c, n, bl in db.execute(
+                           "SELECT client, count(*), sum(status='blocked') FROM queries WHERE ts>=? "
+                           "GROUP BY client ORDER BY 2 DESC LIMIT 100", (since,))]
+            top = {s: [{"name": n, "total": c} for n, c in db.execute(
+                "SELECT name, count(*) FROM queries WHERE ts>=? AND status=? GROUP BY name ORDER BY 2 DESC LIMIT 15",
+                (since, s))] for s in ("ok", "blocked")}
+        finally:
+            db.close()
+        return {"total": total, "blocked": blocked or 0, "errors": errors or 0, "ms": ms, "step": step,
+                "series": series, "clients": clients, "top": top["ok"], "top_blocked": top["blocked"]}
+
+    def recent(self, name_of, search="", status="", limit=200):
+        where, args = ["1"], []
+        if search:
+            where.append("(name LIKE ? ESCAPE '\\' OR ip LIKE ? ESCAPE '\\')")
+            args += ["%" + re.sub(r"([\\%_])", r"\\\1", search) + "%"] * 2
+        if status:
+            where.append("status=?")
+            args.append(status)
+        db = self.connect()
+        try:
+            rows = db.execute("SELECT ts,client,ip,name,type,status,reason,ms FROM queries WHERE %s "
+                              "ORDER BY ts DESC LIMIT ?" % " AND ".join(where), args + [limit]).fetchall()
+        finally:
+            db.close()
+        return [{"ts": r[0], "client": name_of(r[1], [r[2]]), "ip": r[2], "name": r[3],
+                 "type": TYPES.get(r[4], str(r[4])), "status": r[5], "reason": r[6], "ms": r[7]} for r in rows]
+
+
+# --- Unbound ----------------------------------------------------------------
+
+class Upstream(asyncio.DatagramProtocol):
+    """Sender forespørgsler til Unbound og parrer svarene. Prøver igen, hvis Unbound er ved at starte."""
+
+    def __init__(self, host, port, timeout=8.0):
+        self.host, self.port, self.timeout = host, port, timeout
+        self.pending, self.transport = {}, None
+
+    async def start(self):
+        await asyncio.get_running_loop().create_datagram_endpoint(lambda: self, remote_addr=(self.host, self.port))
+
+    def connection_made(self, transport):
+        self.transport = transport
+
+    def datagram_received(self, data, addr):
+        if len(data) < 12:
+            return
+        entry = self.pending.get(data[0] << 8 | data[1])
+        if entry and not entry[0].done() and data[12:len(entry[1]) + 12].lower() == entry[1]:
+            entry[0].set_result(data)
+
+    def error_received(self, exc):
+        # "Connection refused": Unbound kører ikke lige nu. Lad alle ventende prøve igen
+        for future, _question in list(self.pending.values()):
+            if not future.done():
+                future.set_exception(ConnectionError(str(exc)))
+
+    async def _udp(self, buf, q, timeout):
+        for _ in range(20):
+            qid = secrets.randbelow(65536)
+            if qid not in self.pending:
+                break
+        else:
+            raise ConnectionError("for mange samtidige forespørgsler")
+        future = asyncio.get_running_loop().create_future()
+        self.pending[qid] = (future, bytes(buf[12:q.qend]).lower())
+        try:
+            self.transport.sendto(struct.pack("!H", qid) + bytes(buf[2:]))
+            return await asyncio.wait_for(future, timeout)
+        finally:
+            self.pending.pop(qid, None)
+
+    async def _tcp(self, buf):
+        # Ny forbindelse hver gang: en genbrugt kan være lukket af Unbound i mellemtiden
+        reader, writer = await asyncio.open_connection(self.host, self.port)
+        try:
+            writer.write(struct.pack("!H", len(buf)) + bytes(buf))
+            await writer.drain()
+            size = struct.unpack("!H", await reader.readexactly(2))[0]
+            return await reader.readexactly(size)
+        finally:
+            writer.close()
+
+    async def ask(self, buf, q, tcp):
+        deadline = time.monotonic() + self.timeout
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise asyncio.TimeoutError()
+            try:
+                if tcp:
+                    reply = await asyncio.wait_for(self._tcp(buf), left)
+                else:
+                    reply = await self._udp(buf, q, left)
+                return bytes(buf[:2]) + reply[2:]
+            except (OSError, asyncio.IncompleteReadError):
+                await asyncio.sleep(min(0.25, max(0.0, left)))
+
+
+class Unbound:
+    """Starter Unbound og genstarter den, hvis den stopper."""
+
+    def __init__(self, conf):
+        self.conf, self.restarts, self.proc, self.since = conf, 0, None, 0
+
+    async def run(self):
+        delay = 1
+        while True:
+            started = time.monotonic()
+            try:
+                self.proc = await asyncio.create_subprocess_exec("unbound", "-d", "-p", "-c", self.conf)
+                self.since = time.time()
+                log.info("Unbound startet (pid %d)", self.proc.pid)
+                code = await self.proc.wait()
+                log.error("Unbound stoppede med kode %s", code)
+            except OSError as e:
+                log.error("Kunne ikke starte Unbound: %s", e)
+            self.proc = None
+            self.restarts += 1
+            delay = 1 if time.monotonic() - started > 60 else min(delay * 2, 30)
+            await asyncio.sleep(delay)
+
+    async def stop(self):
+        if self.proc:
+            self.proc.terminate()
+            try:
+                await asyncio.wait_for(self.proc.wait(), 5)
+            except asyncio.TimeoutError:
+                self.proc.kill()
+
+
+# --- DNS-server -------------------------------------------------------------
+
+IP_PKTINFO = getattr(socket, "IP_PKTINFO", 8)
+
+
+class UDPSocket:
+    """UDP-socket, som svarer fra netop den adresse, der blev spurgt.
+
+    En server med flere IPv6-adresser ville ellers kunne svare fra en anden, og så smider klienten svaret væk.
+    """
+
+    def __init__(self, family, host, port, handler):
+        self.family, self.handler = family, handler
+        self.sock = socket.socket(family, socket.SOCK_DGRAM)
+        self.sock.setblocking(False)
+        if family == socket.AF_INET6:
+            self.sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        self.pktinfo = hasattr(self.sock, "recvmsg") and sys.platform.startswith("linux")
+        if self.pktinfo:
+            if family == socket.AF_INET6:
+                self.sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_RECVPKTINFO, 1)
+            else:
+                self.sock.setsockopt(socket.IPPROTO_IP, IP_PKTINFO, 1)
+        self.sock.bind((host, port))
+        self.loop = asyncio.get_running_loop()
+        self.loop.add_reader(self.sock.fileno(), self.readable)
+
+    def readable(self):
+        for _ in range(64):
+            try:
+                if self.pktinfo:
+                    data, anc, _flags, addr = self.sock.recvmsg(4096, 256)
+                else:
+                    data, addr = self.sock.recvfrom(4096)
+                    anc = []
+            except (BlockingIOError, InterruptedError):
+                return
+            except OSError:
+                continue
+            self.handler(data, addr, functools.partial(self.reply, addr, anc))
+
+    def reply(self, addr, anc, data):
+        try:
+            if not self.pktinfo:
+                self.sock.sendto(data, addr)
+                return
+            out = []
+            for level, kind, info in anc:
+                if level == socket.IPPROTO_IPV6 and kind == socket.IPV6_PKTINFO:
+                    out.append((level, kind, info))
+                elif level == socket.IPPROTO_IP and kind == IP_PKTINFO:
+                    # ifindex, adressen pakken ramte, (modtager udelades)
+                    out.append((level, kind, struct.pack("=I4s4s", 0, info[4:8], b"\0" * 4)))
+            self.sock.sendmsg([data], out, 0, addr)
+        except OSError as e:
+            log.debug("Kunne ikke svare %s: %s", addr[0], e)
+
+    def close(self):
+        self.loop.remove_reader(self.sock.fileno())
+        self.sock.close()
+
+
+class Server:
+    def __init__(self, cfg, stats, upstream, neighbours=None):
+        self.cfg, self.stats, self.upstream = cfg, stats, upstream
+        self.neighbours = neighbours or Neighbours()
+        self.unbound = None
+        self.paused_until = 0.0
+        self.updating = False
+        self.tasks, self.sockets, self.tcp, self.tcp_clients = set(), [], [], 0
+        self.loop = None
+        self.gravity = Gravity(os.path.join(cfg.dir, "gravity.bin"))
+        self.reload()
+
+    def reload(self, gravity=False):
+        if gravity:
+            self.gravity = Gravity(os.path.join(self.cfg.dir, "gravity.bin"))
+        with self.cfg.lock:
+            self.policy = Policy(self.cfg, self.gravity)
+            self.allow_from = [ipaddress.ip_network(n, strict=False) for n in self.cfg["allow_from"]]
+        for bad in self.policy.bad:
+            log.warning("Ugyldig regex sprunget over: %s", bad)
+
+    def name_of(self, client, ips):
+        reverse = self.policy.reverse
+        for ip in ips:
+            host = reverse.get(ip) or self.neighbours.name(ip, reverse)
+            if host:
+                return host
+        for ip, mac in list(self.neighbours.table.items()):
+            if mac == client and ip in reverse:
+                return reverse[ip]
+        return ips[0] if ips else client
+
+    def may_ask(self, ip, mac):
+        """Svar kun eget netværk, så serveren ikke kan misbruges udefra."""
+        addr = ipaddress.ip_address(ip)
+        return bool(mac) or addr.is_private or addr.is_link_local or addr.is_loopback or any(
+            addr.version == n.version and addr in n for n in self.allow_from)
+
+    async def answer(self, buf, ip, tcp):
+        """Svaret på én forespørgsel, eller None hvis den skal ignoreres."""
+        start = time.perf_counter()
+        ip = clean_ip(ip)
+        if len(buf) < 12 or buf[2] & 0x80:
+            return None
+        if self.neighbours.mac(ip) is None and not ipaddress.ip_address(ip).is_loopback:
+            await self.neighbours.refresh(1)
+        mac = self.neighbours.mac(ip)
+        if not self.may_ask(ip, mac):
+            return None
+        if buf[2] & 0x78:
+            return error_reply(buf, NOTIMP)
+        try:
+            q = parse_query(buf)
+        except DNSError:
+            return error_reply(buf, FORMERR)
+
+        policy = self.policy
+        status, reason, reply = "ok", "", None
+        local = policy.local(q, self.neighbours) if q.qclass == 1 else None
+        if local:
+            status, reply = "local", make_reply(buf, q, *local)
+        else:
+            mask = policy.client_mask(ip, mac)
+            active = time.time() >= self.paused_until
+            verdict = policy.decide(q.name, mask) if active else ""
+            if not verdict:
+                try:
+                    reply = await self.upstream.ask(buf, q, tcp)
+                except (asyncio.TimeoutError, OSError) as e:
+                    status, reason = "error", "intet svar fra Unbound" if not str(e) else str(e)
+                    reply = make_reply(buf, q, SERVFAIL)
+                else:
+                    if reply[3] & 15 == SERVFAIL:
+                        status, reason = "error", "SERVFAIL"
+                    if verdict is None:
+                        for target in cname_targets(reply):
+                            verdict = policy.decide(target, mask)
+                            if verdict:
+                                verdict = "alias %s (%s)" % (target, verdict)
+                                break
+            if verdict:
+                status, reason = "blocked", verdict
+                rdata = {A: b"\0" * 4, AAAA: b"\0" * 16}.get(q.qtype)
+                reply = make_reply(buf, q, NOERROR, [(q.name, q.qtype, BLOCK_TTL, rdata)] if rdata else [])
+        self.stats.add(time.time(), mac or ip, ip, q.name, q.qtype, status, reason, (time.perf_counter() - start) * 1000)
+        return reply
+
+    def on_udp(self, data, addr, send):
+        if len(self.tasks) >= 2000:
+            return
+        async def work():
+            try:
+                reply = await self.answer(data, addr[0], False)
+                if reply:
+                    send(reply)
+            except Exception:
+                log.exception("Fejl i forespørgsel")
+        task = self.loop.create_task(work())
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+
+    async def on_tcp(self, reader, writer):
+        if self.tcp_clients >= 200:
+            writer.close()
+            return
+        self.tcp_clients += 1
+        try:
+            while True:
+                size = struct.unpack("!H", await asyncio.wait_for(reader.readexactly(2), 30))[0]
+                data = await asyncio.wait_for(reader.readexactly(size), 10)
+                reply = await self.answer(data, writer.get_extra_info("peername")[0], True)
+                if not reply:
+                    break
+                writer.write(struct.pack("!H", len(reply)) + reply)
+                await writer.drain()
+        except (asyncio.TimeoutError, asyncio.IncompleteReadError, OSError):
+            pass
+        finally:
+            self.tcp_clients -= 1
+            writer.close()
+
+    async def start(self, port, hosts=("0.0.0.0", "::")):
+        self.loop = asyncio.get_running_loop()
+        await self.upstream.start()
+        for host in hosts:
+            family = socket.AF_INET6 if ":" in host else socket.AF_INET
+            try:
+                self.sockets.append(UDPSocket(family, host, port, self.on_udp))
+                self.tcp.append(await asyncio.start_server(self.on_tcp, host, port, family=family))
+            except OSError as e:
+                if family == socket.AF_INET:
+                    raise
+                log.warning("IPv6 er ikke tilgængelig: %s", e)
+
+    async def update(self):
+        """Byg blokeringsfilen i en egen proces og skift den ind."""
+        if self.updating:
+            return
+        self.updating = True
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, os.path.abspath(__file__), "--data", self.cfg.dir, "--update")
+            if await proc.wait() == 0:
+                await self.loop.run_in_executor(None, self.reload, True)
+        finally:
+            self.updating = False
+
+    async def housekeeping(self):
+        while True:
+            await self.neighbours.refresh(30)
+            now = datetime.datetime.now()
+            age = time.time() - self.gravity.info["time"]
+            # Missede vi natten, hentes listerne ved først givne lejlighed. Efter en fejl ventes en time
+            if (age > 36 * 3600 or (now.hour == self.cfg["update_hour"] and age > 7200)) and \
+                    time.monotonic() - getattr(self, "tried", -1e9) > 3600:
+                self.tried = time.monotonic()
+                task = self.loop.create_task(self.update())
+                self.tasks.add(task)
+                task.add_done_callback(self.tasks.discard)
+            await asyncio.sleep(30)
+
+
+# --- Webside ----------------------------------------------------------------
+
+def load_password(cfg):
+    password = os.environ.get("UNHOLE_PASSWORD")
+    if password:
+        return password
+    path = os.path.join(cfg.dir, "password")
+    if not os.path.exists(path):
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(secrets.token_urlsafe(12))
+        log.info("Adgangskoden til websiden ligger i %s", path)
+    with open(path, encoding="utf-8") as f:
+        password = f.read().strip()
+    if not password:
+        raise SystemExit("%s er tom - slet filen, så laves en ny adgangskode" % path)
+    return password
+
+
+def make_web(server, password):
+    class Handler(BaseHTTPRequestHandler):
+        timeout = 30
+
+        def log_message(self, *args):
+            pass
+
+        def send(self, code, body, ctype="application/json; charset=utf-8", extra=()):
+            if not isinstance(body, bytes):
+                body = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            for k, v in (("Content-Type", ctype), ("Content-Length", str(len(body))), ("Cache-Control", "no-store"),
+                         ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"), *extra):
+                self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def allowed(self):
+            kind, _, value = self.headers.get("Authorization", "").partition(" ")
+            try:
+                given = base64.b64decode(value).decode("utf-8").partition(":")[2] if kind.lower() == "basic" else ""
+            except ValueError:
+                given = ""
+            if hmac.compare_digest(given.encode(), password.encode()):
+                return True
+            if given:
+                time.sleep(1)
+            self.send(401, {"error": "Log ind"}, extra=[("WWW-Authenticate", 'Basic realm="unhole"')])
+            return False
+
+        def do_GET(self):
+            if not self.allowed():
+                return
+            url = urllib.parse.urlsplit(self.path)
+            args = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
+            if url.path == "/":
+                with open(os.path.join(HERE, "index.html"), "rb") as f:
+                    self.send(200, f.read(), "text/html; charset=utf-8")
+            elif url.path == "/api/summary":
+                hours = 168 if args.get("hours") == "168" else 24
+                data = server.stats.summary(hours, server.name_of)
+                u = server.unbound
+                data.update(gravity=server.gravity.n, lists=server.gravity.info["lists"],
+                            updated=server.gravity.info["time"], updating=server.updating,
+                            paused=max(0, round(server.paused_until - time.time())),
+                            unbound={"running": bool(u and u.proc), "restarts": u.restarts if u else 0})
+                self.send(200, data)
+            elif url.path == "/api/queries":
+                self.send(200, server.stats.recent(server.name_of, args.get("search", "")[:100], args.get("status", "")))
+            elif url.path == "/api/domains":
+                self.send(200, server.cfg["domains"])
+            else:
+                self.send(404, {"error": "Findes ikke"})
+
+        def do_POST(self):
+            if not self.allowed():
+                return
+            # Headeren kan ikke sættes af fremmede sider uden CORS, så de kan ikke sende kommandoer i dit navn
+            if self.headers.get("X-Unhole") != "1":
+                self.send(403, {"error": "Mangler X-Unhole"})
+                return
+            try:
+                size = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(size) or b"{}") if 0 <= size < 10000 else None
+                result = self.run_command(body)
+            except (ValueError, KeyError, TypeError, AttributeError) as e:
+                self.send(400, {"error": str(e)})
+                return
+            self.send(*(200, {"ok": True}) if result else (404, {"error": "Findes ikke"}))
+
+        def run_command(self, body):
+            if self.path == "/api/pause":
+                seconds = max(0, min(86400, int(body["seconds"])))
+                server.paused_until = time.time() + seconds if seconds else 0.0
+            elif self.path == "/api/update":
+                asyncio.run_coroutine_threadsafe(server.update(), server.loop)
+            elif self.path == "/api/domain":
+                domain, action = body["domain"].strip().lower().rstrip("."), body["action"]
+                if action not in ("allow", "deny", "remove") or not DOMAIN_RE.match(domain):
+                    raise ValueError("Ugyldigt domæne")
+                cfg = server.cfg
+                with cfg.lock:
+                    keep = [d for d in cfg["domains"]
+                            if d.get("kind", "exact") != "exact" or d["domain"].lower() != domain]
+                    if action != "remove":
+                        keep.append({"domain": domain, "action": action, "groups": list(cfg["groups"])})
+                    cfg.data["domains"] = keep
+                    cfg.save()
+                server.reload()
+            else:
+                return False
+            return True
+
+    return Handler
+
+
+# --- Import fra Pi-hole -----------------------------------------------------
+
+def import_pihole(cfg, base, password=None):
+    """Erstatter lister, regler, grupper, klienter og lokale navne med dem fra en Pi-hole v6."""
+    base, headers = base.rstrip("/"), {"User-Agent": "unhole"}
+    if base.endswith("/admin"):
+        base = base[:-6]
+
+    def call(path, method="GET", body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        request = urllib.request.Request(base + "/api/" + path, data=data, method=method, headers=headers)
+        with urllib.request.urlopen(request, timeout=30) as r:
+            raw = r.read()
+            return json.loads(raw) if raw else {}
+
+    if password:
+        headers["X-FTL-SID"] = call("auth", "POST", {"password": password})["session"]["sid"]
+    try:
+        groups = [g for g in call("groups")["groups"] if g["enabled"]]
+        groups.sort(key=lambda g: g["id"])
+        names = {g["id"]: g["name"] for g in groups}
+        pick = lambda item: [names[i] for i in item["groups"] if i in names]
+        lists = [{"url": x["address"], "type": x["type"], "enabled": x["enabled"], "groups": pick(x)}
+                 for x in call("lists")["lists"]]
+        domains, skipped = [], []
+        for d in call("domains")["domains"]:
+            if d["kind"] == "regex" and ";" in d["domain"]:
+                skipped.append(d["domain"])     # Pi-holes egne tilføjelser, fx ;querytype=
+                continue
+            domains.append({"domain": d["domain"], "action": d["type"], "kind": d["kind"],
+                            "enabled": d["enabled"], "groups": pick(d)})
+        clients = {c["client"]: pick(c) for c in call("clients")["clients"]}
+        dns = call("config/dns")["config"]["dns"]
+    finally:
+        if password:
+            call("auth", "DELETE")
+    if 0 not in names:
+        raise SystemExit("Gruppen Default er slået fra i Pi-hole - slå den til og prøv igen")
+    with cfg.lock:
+        cfg.data.update(groups=[g["name"] for g in groups], lists=lists, domains=domains, clients=clients,
+                        hosts=dns["hosts"], cnames=dns["cnameRecords"])
+        cfg.save()
+    log.info("Importeret: %d lister, %d regler, %d klienter, %d lokale navne, %d aliaser",
+             len(lists), len(domains), len(clients), len(dns["hosts"]), len(dns["cnameRecords"]))
+    for s in skipped:
+        log.warning("Understøttes ikke, sprunget over: %s", s)
+
+
+# --- Opstart ----------------------------------------------------------------
+
+async def serve(cfg, conf):
+    stats = Stats(os.path.join(cfg.dir, "stats.db"), cfg["retention_days"])
+    server = Server(cfg, stats, Upstream("127.0.0.1", cfg["upstream_port"]))
+    server.unbound = Unbound(conf)
+    await server.start(cfg["dns_port"])
+    web = ThreadingHTTPServer(("", cfg["web_port"]), make_web(server, load_password(cfg)))
+    web.daemon_threads = True
+    threading.Thread(target=web.serve_forever, daemon=True).start()
+    log.info("DNS på port %d, webside på port %d, %d domæner på listerne",
+             cfg["dns_port"], cfg["web_port"], server.gravity.n)
+    stop = asyncio.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        server.loop.add_signal_handler(sig, stop.set)
+    jobs = [asyncio.create_task(server.unbound.run()), asyncio.create_task(server.housekeeping()),
+            asyncio.create_task(stop.wait())]
+    # Dør en af opgaverne uventet, stopper vi, så Docker kan starte forfra
+    done, _ = await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
+    for job in jobs:
+        job.cancel()
+    await server.unbound.stop()
+    web.shutdown()
+    stats.stop()
+    for job in done:
+        if job.exception():
+            raise job.exception()
+
+
+def main():
+    p = argparse.ArgumentParser(description="DNS-blokering oven på Unbound")
+    p.add_argument("--data", default=os.environ.get("UNHOLE_DATA", os.path.join(HERE, "data")))
+    p.add_argument("--unbound-conf", default=os.path.join(HERE, "unbound.conf"))
+    p.add_argument("--import-pihole", metavar="URL", help="adgangskode, hvis der er en, i PIHOLE_PASSWORD")
+    p.add_argument("--update", action="store_true")
+    args = p.parse_args()
+    logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
+    cfg = Config(args.data)
+    if args.import_pihole:
+        import_pihole(cfg, args.import_pihole, os.environ.get("PIHOLE_PASSWORD"))
+    elif args.update:
+        sys.exit(0 if build_gravity(cfg) else 1)
+    else:
+        asyncio.run(serve(cfg, args.unbound_conf))
+
+
+if __name__ == "__main__":
+    main()
