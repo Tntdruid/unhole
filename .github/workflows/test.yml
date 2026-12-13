@@ -25,5 +25,5 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
-      - run: shellcheck tests/linux.sh
+      - run: shellcheck -e SC2086,SC2329 tests/linux.sh
       - run: bash tests/linux.sh

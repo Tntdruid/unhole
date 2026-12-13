@@ -2,7 +2,7 @@
 # Tester Docker-billedet på et rigtigt Linux-netværk med rigtig Unbound.
 # Kræver docker, jq og internetadgang. Laver sit eget netværk og rydder op bagefter.
 set -uo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
 
 NET=unhole-test SRV=unhole-test-server CLI=unhole-test-client
 DATA=$(mktemp -d)
