@@ -50,6 +50,21 @@ Test fra en pc, før du ændrer noget i OPNsense:
 nslookup doubleclick.net <unholes IP>
 ```
 
+## Lokale navne fra OPNsense
+
+unhole kan hente navne fra Kea DHCP på OPNsense hvert 5. minut, både reservationer og leases. Lav en API-nøgle i OPNsense
+under **System → Access → Users** til en bruger, der kun har adgang til Kea DHCP, og kør:
+
+```bash
+docker compose run --rm unhole --setup-opnsense https://firewall.eksempel.dk eksempel.dk
+docker compose restart
+```
+
+Nøglen bliver prøvet først og gemmes i `data/opnsense.key`, som kun root kan læse. Certifikatet skal være gyldigt. Har
+OPNsense et selvsigneret, så læg det i `data/` og skriv filnavnet i `ca_cert` under `opnsense` i `data/config.json`.
+
+Navne i `hosts` vinder over navne fra DHCP. Svarer OPNsense ikke, bruges de sidst hentede navne.
+
 ## Indstillinger
 
 Alt ligger i `data/config.json`. Genstart efter ændringer.
@@ -61,6 +76,7 @@ Alt ligger i `data/config.json`. Genstart efter ændringer.
 | `groups` | Navne. Den første gælder for klienter, der ikke er nævnt |
 | `clients` | MAC-adresse, IP eller net → grupper |
 | `hosts`, `cnames` | Lokale navne som i Pi-hole: `"10.10.1.19 pc.lan pc"` og `"web.lan,pc.lan"` |
+| `opnsense` | `url`, `domain`, `leases` (dynamiske leases med) og `ca_cert` |
 | `update_hour` | Klokketime, hvor listerne hentes |
 | `retention_days` | Dage med statistik |
 | `allow_from` | Ekstra net, der må spørge, fx `["10.20.0.0/16"]` |

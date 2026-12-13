@@ -135,7 +135,7 @@ const refresh = attempt(async () => {
   data = await call("/api/summary?hours=" + $("hours").value);
   const u = data.unbound;
   $("state").textContent = [data.paused ? `Blokering på pause i ${Math.ceil(data.paused / 60)} min` : "Blokering er slået til",
-    u.running ? "Unbound kører" : "Unbound kører IKKE", u.restarts ? `${u.restarts} genstart af Unbound` : "", data.updating ? "henter lister…" : ""].filter(Boolean).join(" · ");
+    u.running ? "Unbound kører" : "Unbound kører IKKE", u.restarts ? `${u.restarts} genstart af Unbound` : "", data.updating ? "henter lister…" : "", data.names_error ? "kan ikke hente navne fra OPNsense: " + data.names_error : ""].filter(Boolean).join(" · ");
   $("pause").textContent = data.paused ? "Slå til igen" : "Pause 5 min"; $("update").disabled = data.updating;
   const pct = data.total ? (data.blocked / data.total * 100).toLocaleString("da-DK", {maximumFractionDigits:1}) : "0";
   $("tiles").replaceChildren(...[[num(data.total), "forespørgsler"], [num(data.blocked), `blokeret (${pct} %)`], [num(data.clients.length), "klienter"],

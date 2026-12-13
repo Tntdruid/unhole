@@ -6,6 +6,8 @@ Unbound, det selv starter og holder i live, og viser statistik på en webside.
 
   unhole.py                      kør serveren
   unhole.py --import-pihole URL  hent lister, regler, grupper, klienter og lokale navne fra en Pi-hole v6
+  unhole.py --setup-opnsense URL DOMÆNE
+                                 hent lokale navne fra Kea DHCP på OPNsense hvert 5. minut
   unhole.py --update             hent listerne igen og byg blokeringsfilen
 
 Kræver kun Python 3.10+ og Unbound.
@@ -18,6 +20,7 @@ import bisect
 import collections
 import datetime
 import functools
+import getpass
 import hashlib
 import hmac
 import ipaddress
@@ -31,6 +34,7 @@ import secrets
 import signal
 import socket
 import sqlite3
+import ssl
 import struct
 import subprocess
 import sys
@@ -57,6 +61,7 @@ DEFAULTS = {
     "clients": {},
     "hosts": [],
     "cnames": [],
+    "opnsense": {"url": "", "domain": "", "leases": True, "ca_cert": ""},
 }
 
 A, CNAME, PTR, AAAA, OPT = 1, 5, 12, 28, 41
@@ -398,7 +403,7 @@ def suffixes(name):
 class Policy:
     """Alle regler i én uforanderlig pakke. Ved ændringer bygges en ny, og den skiftes ind på én gang."""
 
-    def __init__(self, cfg, gravity):
+    def __init__(self, cfg, gravity, dhcp_hosts=()):
         self.gravity = gravity
         names = cfg["groups"]
         self.exact = {"allow": {}, "deny": {}}
@@ -437,7 +442,11 @@ class Policy:
         self.decide = functools.lru_cache(maxsize=20000)(self._decide)
 
         self.forward, self.reverse, self.alias = {}, {}, {}
-        for line in cfg["hosts"]:
+        # Dine egne navne vinder over navne fra DHCP, hver for sig for IPv4 og IPv6
+        own = {(":" in words[0], h.lower()) for words in map(str.split, cfg["hosts"]) for h in words[1:]}
+        dhcp = [line for line in dhcp_hosts
+                if not any((":" in line.split()[0], h) in own for h in line.split()[1:])]
+        for line in [*cfg["hosts"], *dhcp]:
             ip, *hosts = line.split()
             addr = ipaddress.ip_address(ip)
             for host in hosts:
@@ -511,6 +520,130 @@ class Policy:
             version = 4 if q.qtype == A else 6
             answers += [(name, q.qtype, LOCAL_TTL, ip.packed) for ip in self.forward[name] if ip.version == version]
         return NOERROR, answers
+
+
+# --- Navne fra OPNsense ------------------------------------------------------
+
+class Kea:
+    """Henter navne fra Kea DHCP på OPNsense: reservationer og leases, IPv4 og IPv6."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.key_file = os.path.join(cfg.dir, "opnsense.key")
+        self.cache = os.path.join(cfg.dir, "opnsense.hosts")
+        self.hosts, self.error, self.last = [], "", -1e9
+        if self.active and os.path.exists(self.cache):
+            with open(self.cache, encoding="utf-8") as f:
+                self.hosts = f.read().splitlines()
+
+    @property
+    def active(self):
+        return bool(self.cfg["opnsense"].get("url"))
+
+    def credentials(self):
+        """key=... og secret=... på hver sin linje, som i den fil OPNsense selv giver dig."""
+        with open(self.key_file, encoding="utf-8") as f:
+            found = dict(line.strip().split("=", 1) for line in f if "=" in line)
+        return found["key"].strip(), found["secret"].strip()
+
+    def call(self, path):
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *args):
+                return None     # nøglen må ikke følge med til en anden adresse
+        options = self.cfg["opnsense"]
+        if not options["url"].startswith("https://"):
+            raise ValueError("adressen skal begynde med https://")
+        ca = options.get("ca_cert")
+        context = ssl.create_default_context(cafile=os.path.join(self.cfg.dir, ca) if ca else None)
+        opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=context), NoRedirect)
+        request = urllib.request.Request(
+            options["url"].rstrip("/") + "/api/kea/" + path, data=b'{"current":1,"rowCount":-1,"searchPhrase":""}',
+            headers={"Content-Type": "application/json", "User-Agent": "unhole",
+                     "Authorization": "Basic " + base64.b64encode(":".join(self.credentials()).encode()).decode()})
+        with opener.open(request, timeout=20) as r:
+            return json.loads(r.read())["rows"]
+
+    def fetch(self):
+        """Linjer som "10.0.0.5 pc.lan pc"."""
+        leases, domain = self.cfg["opnsense"].get("leases", True), self.cfg["opnsense"]["domain"].lower().strip(".")
+        found = []
+        for version in (4, 6):
+            rows = [(r.get("ip_address"), r.get("hostname"), r.get("hw_address"))
+                    for r in self.call("dhcpv%d/search_reservation" % version)]
+            if leases:
+                active = [r for r in self.call("leases%d/search" % version)
+                          if str(r.get("state") or "0") in ("0", "default")]
+                # Nyeste først, så en enhed med flere leases får den adresse, den sidst fornyede
+                active.sort(key=lambda r: -float(r.get("expire") or 0))
+                rows += [(r.get("address"), r.get("hostname"), r.get("hwaddr")) for r in active]
+            found.append(rows)
+        # Mange telefoner og tv sender intet navn over DHCPv6: lån det fra samme enheds IPv4 via MAC-adressen
+        by_mac = {}
+        for _ip, host, mac in found[0]:
+            if host and mac:
+                by_mac.setdefault(mac.lower(), host)
+        out = []
+        for rows in found:
+            seen = set()
+            for ip, host, mac in rows:
+                host = re.sub(r"[^a-z0-9-]", "", (host or by_mac.get((mac or "").lower(), "")).split(".")[0].lower())
+                if ip and host and host not in seen:
+                    seen.add(host)
+                    out.append("%s %s %s" % (ipaddress.ip_address(ip), host + "." + domain if domain else host, host))
+        return out
+
+    def refresh(self):
+        """Henter navnene. Returnerer True, hvis noget er ændret. Ved fejl beholdes de gamle."""
+        self.last = time.monotonic()
+        try:
+            hosts = self.fetch()
+            if not hosts:
+                raise ValueError("ingen navne i svaret")
+        except urllib.error.HTTPError as e:
+            error = "HTTP %d%s" % (e.code, " - tjek API-nøglen og dens rettigheder" if e.code in (302, 401, 403) else "")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            error = "%s: %s" % (type(e).__name__, e)
+        else:
+            error = ""
+        if error:
+            if error != self.error:
+                log.warning("Kunne ikke hente navne fra OPNsense: %s", error)
+            self.error = error
+            return False
+        self.error = ""
+        changed = hosts != self.hosts
+        if changed:
+            self.hosts = hosts
+            write_atomic(self.cache, "\n".join(hosts).encode("utf-8"))
+            log.info("%d navne hentet fra OPNsense", len(hosts))
+        # Linjer fra importen, som DHCP også kender, skal følge DHCP fremover og ikke stå fast
+        with self.cfg.lock:
+            keep = [line for line in self.cfg["hosts"] if line.lower() not in hosts]
+            if len(keep) != len(self.cfg["hosts"]):
+                log.info("%d lokale navne følger nu DHCP", len(self.cfg["hosts"]) - len(keep))
+                self.cfg.data["hosts"] = keep
+                self.cfg.save()
+                changed = True
+        return changed
+
+
+def setup_opnsense(cfg, url, domain):
+    """Spørger efter API-nøglen, prøver den og gemmer den."""
+    key = getpass.getpass("API key (vises ikke): ").strip()
+    secret = getpass.getpass("API secret (vises ikke): ").strip()
+    old = dict(cfg["opnsense"])
+    cfg.data["opnsense"] = dict(old, url=url.rstrip("/"), domain=domain)
+    kea = Kea(cfg)
+    kea.credentials = lambda: (key, secret)
+    kea.refresh()
+    if kea.error:
+        raise SystemExit("Det virkede ikke, og intet er gemt: " + kea.error)
+    cfg.save()
+    if os.path.exists(kea.key_file):
+        os.remove(kea.key_file)
+    with os.fdopen(os.open(kea.key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+        f.write("key=%s\nsecret=%s\n" % (key, secret))
+    print("Det virker: %d navne. Genstart unhole for at tage det i brug." % len(kea.hosts))
 
 
 # --- Klienter ---------------------------------------------------------------
@@ -919,13 +1052,14 @@ class Server:
         self.tasks, self.sockets, self.tcp, self.tcp_clients = set(), [], [], 0
         self.loop = None
         self.gravity = Gravity(os.path.join(cfg.dir, "gravity.bin"))
+        self.kea = Kea(cfg)
         self.reload()
 
     def reload(self, gravity=False):
         if gravity:
             self.gravity = Gravity(os.path.join(self.cfg.dir, "gravity.bin"))
         with self.cfg.lock:
-            self.policy = Policy(self.cfg, self.gravity)
+            self.policy = Policy(self.cfg, self.gravity, self.kea.hosts)
             self.allow_from = [ipaddress.ip_network(n, strict=False) for n in self.cfg["allow_from"]]
         for bad in self.policy.bad:
             log.warning("Ugyldig regex sprunget over: %s", bad)
@@ -1060,6 +1194,10 @@ class Server:
         finally:
             self.updating = False
 
+    def update_names(self):
+        if self.kea.refresh():
+            self.reload()
+
     async def housekeeping(self):
         while True:
             await self.neighbours.refresh(30)
@@ -1072,6 +1210,8 @@ class Server:
                 task = self.loop.create_task(self.update())
                 self.tasks.add(task)
                 task.add_done_callback(self.tasks.discard)
+            if self.kea.active and time.monotonic() - self.kea.last > 290:
+                await self.loop.run_in_executor(None, self.update_names)
             await asyncio.sleep(30)
 
 
@@ -1176,6 +1316,7 @@ def make_web(server, password):
                 data = server.stats.summary(hours, server.name_of)
                 u = server.unbound
                 data.update(gravity=server.gravity.n, lists=server.gravity.info["lists"],
+                            names=len(server.policy.forward), names_error=server.kea.error,
                             updated=server.gravity.info["time"], updating=server.updating,
                             paused=max(0, round(server.paused_until - time.time())),
                             unbound={"running": bool(u and u.proc), "restarts": u.restarts if u else 0})
@@ -1306,12 +1447,15 @@ def main():
     p.add_argument("--data", default=os.environ.get("UNHOLE_DATA", os.path.join(HERE, "data")))
     p.add_argument("--unbound-conf", default=os.path.join(HERE, "unbound.conf"))
     p.add_argument("--import-pihole", metavar="URL", help="adgangskode, hvis der er en, i PIHOLE_PASSWORD")
+    p.add_argument("--setup-opnsense", nargs=2, metavar=("URL", "DOMÆNE"), help="spørger efter API-nøglen")
     p.add_argument("--update", action="store_true")
     args = p.parse_args()
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
     cfg = Config(args.data)
     if args.import_pihole:
         import_pihole(cfg, args.import_pihole, os.environ.get("PIHOLE_PASSWORD"))
+    elif args.setup_opnsense:
+        setup_opnsense(cfg, *args.setup_opnsense)
     elif args.update:
         sys.exit(0 if build_gravity(cfg) else 1)
     else:

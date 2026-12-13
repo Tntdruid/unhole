@@ -6,8 +6,11 @@ import functools
 import http.server
 import json
 import os
+import shutil
 import socket
+import ssl
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -457,6 +460,121 @@ class PasswordTests(Base):
         open(os.path.join(self.tmp.name, "password"), "w").close()
         with self.assertRaises(SystemExit):
             unhole.load_password(self.cfg)
+
+
+class KeaTests(Base):
+    def kea(self, **rows):
+        self.cfg.data["opnsense"] = {"url": "https://opn", "domain": "lan"}
+        kea = unhole.Kea(self.cfg)
+        self.rows = {"dhcpv4/search_reservation": [{"ip_address": "10.0.0.20", "hostname": "NAS.gammel.lan"},
+                                                   {"ip_address": "10.0.0.5", "hostname": "printer", "hw_address": "AA:00:00:00:00:05"}],
+                     "leases4/search": [{"address": "10.0.0.100", "hostname": "Laptop_1", "state": "0"},
+                                        {"address": "10.0.0.101", "hostname": "nas"},
+                                        {"address": "10.0.0.102", "hostname": "afvist", "state": "1"},
+                                        {"address": "10.0.0.103", "hostname": "", "hwaddr": "aa:00:00:00:00:03"}],
+                     "dhcpv6/search_reservation": [],
+                     "leases6/search": [{"address": "fd00::41", "hostname": "", "hwaddr": "aa:00:00:00:00:05", "expire": 100},
+                                        {"address": "fd00::42", "hostname": "", "hwaddr": "aa:00:00:00:00:05", "expire": "900"},
+                                        {"address": "fd00::43", "hostname": None, "hwaddr": "aa:00:00:00:00:03"}]}
+        kea.call = lambda path: self.rows[path]
+        return kea
+
+    def test_names(self):
+        kea = self.kea()
+        self.assertTrue(kea.refresh())
+        self.assertEqual(kea.hosts, ["10.0.0.20 nas.lan nas", "10.0.0.5 printer.lan printer", "10.0.0.100 laptop1.lan laptop1",
+                                     "fd00::42 printer.lan printer"])
+        self.assertFalse(kea.refresh(), "intet ændret")
+        self.assertEqual(unhole.Kea(self.cfg).hosts, kea.hosts, "huskes efter en genstart")
+
+    def test_error_keeps_names(self):
+        kea = self.kea()
+        kea.refresh()
+        for answer in ([], None):
+            self.rows = dict.fromkeys(self.rows, answer)
+            self.assertFalse(kea.refresh())
+            self.assertTrue(kea.error)
+            self.assertEqual(len(kea.hosts), 4)
+
+    def test_imported_names_follow_dhcp_and_own_names_win(self):
+        self.cfg.data["hosts"] = ["10.0.0.20 nas.lan nas", "10.9.9.9 printer.lan printer", "10.0.0.1 ruter.lan"]
+        kea = self.kea()
+        kea.refresh()
+        self.assertEqual(self.cfg["hosts"], ["10.9.9.9 printer.lan printer", "10.0.0.1 ruter.lan"])
+        self.rows["dhcpv4/search_reservation"][0]["ip_address"] = "10.0.0.21"
+        self.assertTrue(kea.refresh())
+        names = {k: [str(ip) for ip in v] for k, v in unhole.Policy(self.cfg, unhole.Gravity("x"), kea.hosts).forward.items()}
+        self.assertEqual(names["nas.lan"], ["10.0.0.21"])
+        self.assertEqual(names["printer"], ["10.9.9.9", "fd00::42"], "egen IPv4, men DHCP's IPv6")
+        self.assertEqual(names["ruter.lan"], ["10.0.0.1"])
+
+    def test_key_is_never_sent_unencrypted_and_never_saved_on_error(self):
+        self.cfg.data["opnsense"]["url"] = "http://opn"
+        kea = unhole.Kea(self.cfg)
+        kea.credentials = lambda: self.fail("nøglen må ikke læses")
+        kea.refresh()
+        self.assertIn("https", kea.error)
+        real, unhole.getpass.getpass = unhole.getpass.getpass, lambda prompt: "x"
+        try:
+            with self.assertRaises(SystemExit):
+                unhole.setup_opnsense(self.cfg, "http://opn", "lan")
+        finally:
+            unhole.getpass.getpass = real
+        self.assertFalse(os.path.exists(kea.key_file))
+        self.assertEqual(unhole.Config(self.tmp.name)["opnsense"]["url"], "")
+
+
+    @unittest.skipUnless(shutil.which("openssl"), "kræver openssl")
+    def test_real_https(self):
+        cert, key = (os.path.join(self.tmp.name, n) for n in ("cert.pem", "tls.key"))
+        with open(os.path.join(self.tmp.name, "req.cnf"), "w") as f:
+            f.write("[req]\ndistinguished_name=d\nx509_extensions=e\nprompt=no\n[d]\nCN=localhost\n"
+                    "[e]\nsubjectAltName=DNS:localhost\nbasicConstraints=critical,CA:TRUE\n")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-config", f.name,
+                        "-keyout", key, "-out", cert], check=True, capture_output=True)
+        seen, redirect = [], []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                seen.append((self.path, self.headers["Authorization"]))
+                good = self.headers["Authorization"] == "Basic " + base64.b64encode(b"k=1:s+/=").decode()
+                self.send_response(302 if redirect else 200 if good else 401)
+                self.send_header("Location", "/andet")
+                self.end_headers()
+                row = b'{"ip_address":"10.0.0.7","hostname":"nas"}' if "dhcpv4" in self.path else b""
+                self.wfile.write(b'{"rows":[%s]}' % row if good else b"nej")
+
+            do_GET = do_POST
+
+            def log_message(self, *a):
+                pass
+        web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        web.socket = context.wrap_socket(web.socket, server_side=True)
+        threading.Thread(target=web.serve_forever, daemon=True).start()
+        self.addCleanup(web.server_close)
+        self.addCleanup(web.shutdown)
+        self.cfg.data["opnsense"] = {"url": "https://localhost:%d" % web.server_port, "domain": "lan", "leases": False}
+        kea = unhole.Kea(self.cfg)
+        with open(kea.key_file, "w") as f:
+            f.write("key=k=1\nsecret=s+/=\n")
+        kea.refresh()
+        self.assertIn("CERTIFICATE_VERIFY_FAILED", kea.error)
+        self.assertEqual(seen, [], "nøglen må ikke sendes til en server med ukendt certifikat")
+        self.cfg.data["opnsense"]["ca_cert"] = "cert.pem"
+        self.assertTrue(kea.refresh(), kea.error)
+        self.assertEqual(kea.hosts, ["10.0.0.7 nas.lan nas"])
+        seen.clear()
+        redirect.append(1)
+        kea.refresh()
+        self.assertEqual(([p for p, _ in seen], kea.error[:8]), (["/api/kea/dhcpv4/search_reservation"], "HTTP 302"))
+        redirect.clear()
+        with open(kea.key_file, "w") as f:
+            f.write("key=forkert\nsecret=x\n")
+        kea.refresh()
+        self.assertIn("HTTP 401 - tjek API-nøglen", kea.error)
 
 
 class ImportTests(Base):
