@@ -36,7 +36,8 @@ td button { padding:1px 8px; font-size:13px }
 #chart { position:relative } svg { display:block; width:100%; height:200px }
 svg text { fill:var(--ink2); font-size:12px }
 #tip { position:absolute; top:0; pointer-events:none; background:var(--surface); border:1px solid var(--axis); border-radius:6px; padding:6px 10px; font-size:13px; white-space:nowrap }
-.filters { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:10px } .filters input { flex:1 1 180px; min-width:0 }
+.filters { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:10px } .filters { align-items:center } .filters input:not([type=checkbox]) { flex:1 1 180px; min-width:0 }
+#rulecount,#note { color:var(--ink2); margin:10px 0 0 } #note { margin:0 0 10px }
 #error { color:var(--blocked) } [hidden] { display:none !important }
 </style>
 </head>
@@ -63,6 +64,16 @@ svg text { fill:var(--ink2); font-size:12px }
     <select id="status" aria-label="Status"><option value="">Alle</option><option value="blocked">Blokeret</option><option value="ok">Tilladt</option><option value="local">Lokal</option><option value="error">Fejl</option></select></div>
   <div class="scroll"><table><thead><tr><th>Tid</th><th>Domæne</th><th>Klient</th><th>Svar</th><th></th></tr></thead><tbody id="queries"></tbody></table></div>
 </section>
+<section><h2>Dine regler</h2>
+  <form class="filters" id="add"><input id="newdomain" placeholder="Tilføj domæne, fx eksempel.dk" aria-label="Domæne" autocapitalize="none" autocomplete="off" spellcheck="false" required>
+    <label><input type="checkbox" id="newtree" checked> Også underdomæner</label>
+    <button value="deny">Blokér</button><button value="allow">Tillad</button></form>
+  <p id="note" role="status" hidden></p>
+  <div class="filters"><input id="rulesearch" type="search" placeholder="Søg i regler" aria-label="Søg i regler">
+    <select id="rulekind" aria-label="Vis"><option value="">Alle</option><option value="deny">Blokeret</option><option value="allow">Tilladt</option></select></div>
+  <div class="scroll"><table><thead><tr><th>Domæne</th><th>Regel</th><th></th></tr></thead><tbody id="rules"></tbody></table></div>
+  <p id="rulecount"></p>
+</section>
 <section><h2>Lister</h2><div class="scroll"><table><thead><tr><th>Liste</th><th class="n">Domæner</th><th>Status</th></tr></thead><tbody id="lists"></tbody></table></div></section>
 </main>
 <script>
@@ -87,7 +98,7 @@ function attempt(fn) { return async (...a) => { try { await fn(...a); $("error")
 function ruleButton(name, status) {
   const action = status === "blocked" ? "allow" : "deny";
   return el("button", {textContent: action === "allow" ? "Tillad" : "Blokér", ariaLabel: (action === "allow" ? "Tillad " : "Blokér ") + name,
-    onclick: attempt(async ev => { const b = ev.currentTarget; await call("/api/domain", {domain:name, action});
+    onclick: attempt(async ev => { const b = ev.currentTarget; await saveRule(name, action, false);
       b.textContent = action === "allow" ? "Tilladt" : "Blokeret"; b.disabled = true; })});
 }
 
@@ -139,6 +150,29 @@ const refresh = attempt(async () => {
     fill(id, list.map(d => row(el("td", {className:"name", textContent:d.name}), el("td", {className:"n", textContent:num(d.total)}), el("td", {className:"n"}, ruleButton(d.name, s)))), "Intet endnu", 3);
   fill("lists", data.lists.map(l => row(el("td", {className:"name", textContent:l.url}), el("td", {className:"n", textContent:num(l.domains)}), el("td", {textContent:l.status}))), "Listerne er ikke hentet endnu", 3);
 });
+let rules = [];
+const SHOW = 100;
+async function saveRule(domain, action, tree) {
+  const r = await call("/api/domain", {domain, action, tree});
+  $("note").textContent = r.note || `${domain} er nu ${action === "allow" ? "tilladt" : "blokeret"}`; $("note").hidden = false;
+  await loadRules();
+}
+async function loadRules() { rules = (await call("/api/domains")).reverse(); showRules(); }
+function showRules() {
+  const find = $("rulesearch").value.trim().toLowerCase(), kind = $("rulekind").value;
+  const all = new Set(rules.flatMap(r => r.groups || [])).size;
+  const hits = rules.filter(r => (!kind || r.action === kind) && (r.shown.toLowerCase().includes(find)));
+  fill("rules", hits.slice(0, SHOW).map(r => { const what = r.tree ? "Domæne og underdomæner" : r.kind === "regex" ? "Regex" : "Kun dette domæne";
+    return row(el("td", {className:"name"}, r.shown, el("small", {textContent:what + (r.groups ? " · " + (r.groups.length === all ? "alle grupper" : r.groups.join(", ") || "ingen grupper") : "")})),
+      el("td", {}, r.action === "allow" ? "Tilladt" : "Blokeret", r.enabled === false ? el("small", {textContent:"Slået fra"}) : ""),
+      el("td", {className:"n"}, el("button", {textContent:"Fjern", ariaLabel:"Fjern reglen for " + r.shown, onclick: attempt(async () => {
+        if (!confirm(`Fjern reglen for ${r.shown}?`)) return;
+        await call("/api/rule/remove", {domain:r.domain, action:r.action, kind:r.kind}); await loadRules(); })}))); }), "Ingen regler fundet", 3);
+  $("rulecount").textContent = hits.length > SHOW ? `Viser de nyeste ${SHOW} af ${num(hits.length)} regler. Søg for at finde resten.` : `${num(hits.length)} ${hits.length === 1 ? "regel" : "regler"}`;
+}
+$("rulesearch").oninput = $("rulekind").onchange = showRules;
+$("add").onsubmit = ev => { ev.preventDefault(); attempt(async () => {
+  await saveRule($("newdomain").value, ev.submitter?.value || "deny", $("newtree").checked); $("newdomain").value = ""; })(); };
 let latest = 0;
 const queries = attempt(async () => {
   const mine = ++latest, list = await call("/api/queries?" + new URLSearchParams({search:$("search").value, status:$("status").value}));
@@ -154,7 +188,7 @@ $("status").onchange = queries; $("hours").onchange = refresh;
 $("pause").onclick = attempt(async () => { await call("/api/pause", {seconds:data?.paused ? 0 : 300}); await refresh(); });
 $("update").onclick = attempt(async () => { await call("/api/update", {}); setTimeout(refresh, 500); });
 addEventListener("resize", () => data && chart());
-refresh(); queries(); setInterval(() => { if (!document.hidden) refresh(); }, 15000);
+refresh(); queries(); attempt(loadRules)(); setInterval(() => { if (!document.hidden) refresh(); }, 15000);
 </script>
 </body>
 </html>

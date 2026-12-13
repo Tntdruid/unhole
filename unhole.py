@@ -1094,6 +1094,45 @@ def load_password(cfg):
     return password
 
 
+def rule_name(rule):
+    """(navn, gælder også underdomæner). En rigtig regex vises, som den er."""
+    if rule.get("kind", "exact") == "exact":
+        return rule["domain"].lower().rstrip("."), False
+    simple = SIMPLE_REGEX.match(rule["domain"])
+    return (simple.group(1).replace("\\", "").lower(), True) if simple else (rule["domain"], False)
+
+
+def set_rules(server, rules):
+    server.cfg.data["domains"] = rules
+    server.cfg.save()
+    server.reload()
+
+
+def change_rule(server, domain, action, tree):
+    """Tillad eller blokér et domæne. En tidligere regel for præcis det samme erstattes."""
+    domain = domain.strip().lower().rstrip(".")
+    if action not in ("allow", "deny") or not DOMAIN_RE.match(domain):
+        raise ValueError("Ugyldigt domæne")
+    rule = {"domain": domain, "action": action, "groups": list(server.cfg["groups"])}
+    if tree:
+        rule.update(domain=r"(\.|^)%s$" % domain.replace(".", r"\."), kind="regex")
+    with server.cfg.lock:
+        set_rules(server, [d for d in server.cfg["domains"] if rule_name(d) != (domain, tree)] + [rule])
+        if action == "deny" and server.policy.decide(domain, 1) == "":
+            return {"note": "Reglen er gemt, men en anden regel tillader %s, og tilladt vinder altid" % domain}
+    return True
+
+
+def remove_rule(server, domain, action, kind):
+    with server.cfg.lock:
+        rules = server.cfg["domains"]
+        keep = [d for d in rules if (d["domain"], d["action"], d.get("kind", "exact")) != (domain, action, kind)]
+        if len(keep) == len(rules):
+            return False
+        set_rules(server, keep)
+    return True
+
+
 def make_web(server, password):
     class Handler(BaseHTTPRequestHandler):
         timeout = 30
@@ -1144,7 +1183,8 @@ def make_web(server, password):
             elif url.path == "/api/queries":
                 self.send(200, server.stats.recent(server.name_of, args.get("search", "")[:100], args.get("status", "")))
             elif url.path == "/api/domains":
-                self.send(200, server.cfg["domains"])
+                self.send(200, [dict(d, kind=d.get("kind", "exact"), shown=rule_name(d)[0], tree=rule_name(d)[1])
+                                for d in server.cfg["domains"]])
             else:
                 self.send(404, {"error": "Findes ikke"})
 
@@ -1162,7 +1202,10 @@ def make_web(server, password):
             except (ValueError, KeyError, TypeError, AttributeError) as e:
                 self.send(400, {"error": str(e)})
                 return
-            self.send(*(200, {"ok": True}) if result else (404, {"error": "Findes ikke"}))
+            if not result:
+                self.send(404, {"error": "Findes ikke"})
+            else:
+                self.send(200, {"ok": True, **(result if isinstance(result, dict) else {})})
 
         def run_command(self, body):
             if self.path == "/api/pause":
@@ -1171,18 +1214,9 @@ def make_web(server, password):
             elif self.path == "/api/update":
                 asyncio.run_coroutine_threadsafe(server.update(), server.loop)
             elif self.path == "/api/domain":
-                domain, action = body["domain"].strip().lower().rstrip("."), body["action"]
-                if action not in ("allow", "deny", "remove") or not DOMAIN_RE.match(domain):
-                    raise ValueError("Ugyldigt domæne")
-                cfg = server.cfg
-                with cfg.lock:
-                    keep = [d for d in cfg["domains"]
-                            if d.get("kind", "exact") != "exact" or d["domain"].lower() != domain]
-                    if action != "remove":
-                        keep.append({"domain": domain, "action": action, "groups": list(cfg["groups"])})
-                    cfg.data["domains"] = keep
-                    cfg.save()
-                server.reload()
+                return change_rule(server, body["domain"], body["action"], bool(body.get("tree")))
+            elif self.path == "/api/rule/remove":
+                return remove_rule(server, body["domain"], body["action"], body["kind"])
             else:
                 return False
             return True

@@ -67,7 +67,7 @@ Alt ligger i `data/config.json`. Genstart efter ændringer.
 
 ## Det kan den ikke
 
-DHCP, redigering af lister og grupper på websiden, flere servere i synk og Pi-holes `;querytype=`-regler.
+DHCP, redigering af lister og grupper på websiden (regler for domæner kan godt redigeres), flere servere i synk og Pi-holes `;querytype=`-regler.
 
 ## Test
 

@@ -434,6 +434,20 @@ class ServerTests(Base):
         self.assertEqual((await self.ask("ads.example"))[1], [(1, b"\xc0\0\2\1")])
         self.assertIn("allow", [d["action"] for d in unhole.Config(self.tmp.name)["domains"]])
 
+        # Regler: se, tilføj med underdomæner, skift og fjern
+        rules = lambda body: [(r["shown"], r["tree"], r["action"]) for r in json.loads(body)]
+        await run("/api/domain", {"domain": "Ny.Example.", "action": "deny", "tree": True})
+        self.assertEqual(await self.ask("x.ny.example"), (0, [(1, b"\0" * 4)]))
+        self.assertIn(("ny.example", True, "deny"), rules((await run("/api/domains"))[1]))
+        self.assertIn(b"note", (await run("/api/domain", {"domain": "ads.example", "action": "deny", "tree": True}))[1])
+        await run("/api/domain", {"domain": "ny.example", "action": "allow", "tree": True})
+        listed = json.loads((await run("/api/domains"))[1])
+        self.assertEqual([r["action"] for r in listed if r["shown"] == "ny.example"], ["allow"])
+        rule = next(r for r in listed if r["shown"] == "ny.example")
+        self.assertEqual((await run("/api/rule/remove", rule))[0], 200)
+        self.assertEqual((await run("/api/rule/remove", rule))[0], 404)
+        self.assertNotIn("ny.example", [r[0] for r in rules((await run("/api/domains"))[1])])
+
 
 class PasswordTests(Base):
     def test_generated_once_and_never_empty(self):
