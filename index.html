@@ -56,7 +56,7 @@ nav a:hover { color:var(--ink) } nav a[aria-current] { color:var(--ink); font-we
   <h1>unhole</h1><span id="state" role="status">Henter…</span>
   <button id="pause">Pause 5 min</button>
 </header>
-<nav aria-label="Sider"><a href="#overblik">Overblik</a><a href="#foresporgsler">Forespørgsler</a><a href="#regler">Regler</a><a href="#grupper">Grupper</a><a href="#lister">Lister</a></nav>
+<nav aria-label="Sider"><a href="#overblik">Overblik</a><a href="#foresporgsler">Forespørgsler</a><a href="#regler">Regler</a><a href="#grupper">Grupper</a><a href="#navne">Navne</a><a href="#lister">Lister</a></nav>
 <p id="error" role="alert" hidden></p>
 
 <div id="tab-overblik">
@@ -104,6 +104,18 @@ nav a:hover { color:var(--ink) } nav a[aria-current] { color:var(--ink); font-we
 <section><h2>Enheder</h2>
   <div class="filters"><input id="devicesearch" type="search" placeholder="Søg enhed, IP eller gruppe" aria-label="Søg enhed, IP eller gruppe"></div>
   <div class="scroll"><table class="stack"><thead><tr><th>Enhed</th><th>Grupper</th><th></th></tr></thead><tbody id="devices"></tbody></table></div>
+</section>
+</div>
+
+<div id="tab-navne" hidden>
+<section><h2>Lokale navne</h2>
+  <p class="hint">Navne, som kun findes på dit eget net. Peg på en IP-adresse eller på et andet navn på listen.</p>
+  <form class="filters" id="addrecord"><input id="recordname" placeholder="Navn, fx nas.lan" aria-label="Navn" autocapitalize="none" autocomplete="off" spellcheck="false" required>
+    <input id="recordtarget" placeholder="IP-adresse eller andet navn" aria-label="IP-adresse eller andet navn" autocapitalize="none" autocomplete="off" spellcheck="false" required><button>Tilføj</button></form>
+  <p id="recordnote" class="hint" role="status" hidden></p>
+  <div class="filters"><input id="recordsearch" type="search" placeholder="Søg navn eller adresse" aria-label="Søg navn eller adresse">
+    <select id="recordkind" aria-label="Vis"><option value="">Alle</option><option value="own">Dine egne</option><option value="dhcp">Fra OPNsense</option></select></div>
+  <div class="scroll"><table class="stack"><thead><tr><th>Navn</th><th>Peger på</th><th></th></tr></thead><tbody id="records"></tbody></table></div>
 </section>
 </div>
 
@@ -224,7 +236,10 @@ function showDevices() {
     const about = [d.name === d.id ? "" : d.id, d.ips.length ? (d.ips.find(ip => ip.includes(".")) || "") : "ikke set endnu"].filter(Boolean).join(" · ");
     return row(el("td", {className:"name", title:d.ips.join("\n")}, d.name, el("small", {textContent:about})),
       el("td", {className:"groups"}, chips("client", d.id, d, () => { d.own = true; update(); }), none),
-      el("td", {className:"n"}, d.own && !d.ips.length ? el("button", {textContent:"Glem", ariaLabel:"Glem " + d.name, onclick: attempt(async () => {
+      el("td", {className:"n"}, el("button", {textContent:"Omdøb", ariaLabel:"Omdøb " + d.name, onclick: attempt(async () => {
+        const name = prompt(`Navn til ${d.name}${d.label ? ". Slet teksten for at bruge navnet fra netværket igen" : ""}`, d.label || (d.name === d.id ? "" : d.name));
+        if (name === null || name.trim() === d.label || (!d.label && name.trim() === d.name)) return;
+        await call("/api/client/name", {id:d.id, name}); await loadGroups(); })}), " ", d.own && !d.ips.length ? el("button", {textContent:"Glem", ariaLabel:"Glem " + d.name, onclick: attempt(async () => {
         if (!confirm(`Glem ${d.name}? Kommer enheden igen, får den gruppen ${groups[0]}.`)) return;
         await call("/api/client/forget", {id:d.id}); await loadGroups(); })}) : "")); }), "Ingen enheder fundet", 3);
 }
@@ -236,6 +251,23 @@ function showLists() {
 $("devicesearch").oninput = showDevices;
 $("addgroup").onsubmit = ev => { ev.preventDefault(); attempt(async () => {
   await call("/api/group", {action:"add", name:$("newgroup").value, copy:$("copygroup").value}); $("newgroup").value = ""; await loadRules(); })(); };
+
+let records = [];
+async function loadRecords() { records = await call("/api/records"); showRecords(); }
+function showRecords() {
+  const find = $("recordsearch").value.trim().toLowerCase(), kind = $("recordkind").value;
+  fill("records", records.filter(r => (!kind || (r.kind === "dhcp") === (kind === "dhcp")) && [...r.names, r.target].some(t => t.toLowerCase().includes(find))).map(r =>
+    row(el("td", {className:"name"}, r.names[0], r.names.length > 1 ? el("small", {textContent:"også " + r.names.slice(1).join(", ")}) : ""),
+      el("td", {className:"name"}, r.target, el("small", {textContent:{host:"Adresse", alias:"Alias", dhcp:"Fra OPNsense"}[r.kind]})),
+      el("td", {className:"n"}, r.kind === "dhcp" ? "" : el("button", {textContent:"Fjern", ariaLabel:`Fjern ${r.names[0]} til ${r.target}`, onclick: attempt(async () => {
+        if (!confirm(`Fjern ${r.names.join(", ")} → ${r.target}?`)) return;
+        recordNote((await call("/api/record/remove", {kind:r.kind, line:r.line})).note || `${r.names[0]} er fjernet`); await loadRecords(); })})))), "Ingen navne fundet", 3);
+}
+function recordNote(text) { $("recordnote").textContent = text; $("recordnote").hidden = false; }
+$("recordsearch").oninput = $("recordkind").onchange = showRecords;
+$("addrecord").onsubmit = ev => { ev.preventDefault(); attempt(async () => {
+  const name = $("recordname").value.trim(), target = $("recordtarget").value.trim(), r = await call("/api/record", {name, target});
+  recordNote(r.note || `${name} peger nu på ${target}`); $("recordname").value = $("recordtarget").value = ""; await loadRecords(); $("recordname").focus(); })(); };
 
 let rules = [];
 const SHOW = 100;
@@ -278,7 +310,7 @@ $("update").onclick = attempt(async () => { await call("/api/update", {}); setTi
 const tabs = [...document.querySelectorAll("nav a")], tab = () => (tabs.find(a => a.hash === location.hash) || tabs[0]).hash.slice(1);
 function openTab() {
   for (const a of tabs) { const on = a.hash.slice(1) === tab(); $("tab-" + a.hash.slice(1)).hidden = !on; on ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"); }
-  if (tab() === "foresporgsler") queries(); else if (tab() === "overblik") refresh(); else attempt(async () => { data ??= await call("/api/summary"); await loadRules(); })();
+  if (tab() === "foresporgsler") queries(); else if (tab() === "overblik") refresh(); else if (tab() === "navne") attempt(loadRecords)(); else attempt(async () => { data ??= await call("/api/summary"); await loadRules(); })();
 }
 addEventListener("hashchange", openTab);
 addEventListener("resize", () => data && tab() === "overblik" && chart());

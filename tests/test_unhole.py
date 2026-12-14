@@ -57,6 +57,8 @@ class FakeUnbound(asyncio.DatagramProtocol):
     def build(self, data):
         q = unhole.parse_query(data)
         self.asked.append(q.name)
+        if data[2] & 2 or data[6:10] != b"\0" * 4:    # som Unbound: ugyldigt, og så er kun headeren med i svaret
+            return data[:2] + b"\x81\x01" + b"\0" * 8
         answers = [(q.name, 1, 60, b"\xc0\0\2\1")]
         if q.name == "alias.test":
             answers.insert(0, (q.name, 5, 60, unhole.write_name("tracker.example")))
@@ -387,6 +389,17 @@ class ServerTests(Base):
         self.assertIsNone(await self.s.answer(b"kort", "127.0.0.1", False))
         self.assertEqual((await self.s.answer(b"\0\1\1\0\0\2" + b"\0" * 6, "127.0.0.1", False))[3] & 15, 1)
         self.assertEqual((await self.s.answer(b"\0\1\x28\0\0\1" + b"\0" * 6, "127.0.0.1", False))[3] & 15, 4)
+
+    @aio
+    async def test_invalid_query_is_refused_at_once(self):
+        """Apps, der afprøver DNS, sender med vilje ugyldige opslag. unhole ventede 8 sekunder på et svar, den allerede havde fået."""
+        await self.server()
+        good = query("google.com")
+        for bad in (good[:2] + b"\x03\0" + good[4:], good[:6] + b"\0\1" + good[8:], good[:8] + b"\0\1" + good[10:]):
+            for tcp in (False, True):
+                reply = await asyncio.wait_for(self.s.answer(bad, "127.0.0.1", tcp), 2)
+                self.assertEqual((reply[:2], reply[3] & 15), (bad[:2], unhole.FORMERR))
+                self.assertEqual(reply[12:], good[12:], "spørgsmålet er med, så klienten kan genkende svaret")
 
     @aio
     async def test_waits_for_unbound_to_start(self):
@@ -736,6 +749,57 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(post("/api/group", action="remove", name="Default"), 400)
         self.assertEqual((post("/api/client/forget", id=TV), post("/api/client/forget", id=TV)), (200, 400))
         self.assertEqual(second.policy.client_mask("10.0.0.9", TV), 1)
+
+    def test_own_device_names(self):
+        main, second = self.pair()
+        main.kea.hosts = ["# %s tv.lan" % TV]
+        main.reload()
+        for client, ip in ((TV, "10.0.0.8"), (PC, "10.0.0.7"), (PC, "fd00::7")):
+            main.stats.add(time.time(), client, ip, "a.example", 1, "ok", "", 1.0)
+        main.stats.stop()
+        second.sync.pull(second)
+        post = lambda path, **body: self.post(second, path, body)[0]
+        shown = lambda: {d["id"]: (d["name"], d["label"]) for d in unhole.group_overview(main)["devices"]}
+        self.assertEqual(shown()[TV], ("tv.lan", ""))
+        self.assertEqual(post("/api/client/name", id=TV.upper().replace(":", "-"), name="  Stuens   <b>TV</b> "), 200)
+        self.assertEqual(shown()[TV], ("Stuens <b>TV</b>", "Stuens <b>TV</b>"), "websiden viser det som tekst")
+        self.assertEqual(second.name_of(TV, []), "Stuens <b>TV</b>", "også på nummer to")
+        # En enhed, der er sat op med sin IP, og siden får navn via sin MAC, må ikke ende med to navne
+        post("/api/client/name", id="10.0.0.7", name="Gammelt")
+        self.assertEqual(shown()[PC], ("Gammelt", "Gammelt"))
+        post("/api/client/name", id=PC, name="Kontor")
+        self.assertEqual((shown()[PC][0], len(main.cfg["names"])), ("Kontor", 2))
+        self.assertEqual((post("/api/client/name", id=TV, name="x" * 61), post("/api/client/name", id="vrøvl", name="x")), (400, 400))
+        self.assertEqual(post("/api/client/name", id=TV, name=" "), 200)
+        self.assertEqual(shown()[TV], ("tv.lan", ""))
+        self.assertEqual((post("/api/client/forget", id=PC), main.cfg["names"]), (200, {}))
+
+    def test_local_records(self):
+        main, second = self.pair()
+        second.sync.pull(second)
+        post = lambda path, **body: self.post(second, path, body)
+        add = lambda name, target: post("/api/record", name=name, target=target)[0]
+        rows = lambda: [(r["kind"], r["names"], r["target"]) for r in unhole.record_overview(second)]
+        self.assertEqual(rows(), [("host", ["nas.lan"], "10.0.0.1"), ("dhcp", ["pc.lan", "pc"], "10.0.0.2")])
+        self.assertEqual((add(" Printer.LAN. ", "10.0.0.3"), add("printer.lan", "FD00::3"), add("foto.lan", "printer.lan"), add("f", "foto.lan")), (200,) * 4)
+        ask = lambda name, qtype=1: second.policy.local(unhole.parse_query(query(name, qtype)), second.neighbours)
+        self.assertEqual([r[3] for r in ask("printer.lan")[1]], [bytes([10, 0, 0, 3])])
+        self.assertEqual([r[1] for r in ask("f", 28)[1]], [5, 5, 28])
+        # Dit eget navn vinder over hele linjen fra DHCP, som så heller ikke vises
+        self.assertEqual(add("pc.lan", "10.0.0.9"), 200)
+        self.assertNotIn("dhcp", [kind for kind, _names, _target in rows()])
+        self.assertEqual(post("/api/record", name="pc.lan", target="10.0.0.10")[1]["note"], "pc.lan har nu flere adresser: 10.0.0.9, 10.0.0.10")
+        for name, target in (("pc.lan", "10.0.0.9"), ("foto.lan", "10.0.0.4"), ("nas.lan", "printer.lan"), ("x.lan", "ukendt.lan"), ("x.lan", "x.lan"),
+                             ("foto.lan", "f"), ("x.lan", "fe80::1%eth0"), ("x.lan", "0.0.0.0"), ("x.lan", "10.0.0.999"), ("<b>", "10.0.0.4"),
+                             ("a b", "10.0.0.4"), ("", "10.0.0.4"), ("10.0.0.5", "10.0.0.4"), ("a,b", "pc.lan"), ("x.lan", "")):
+            self.assertEqual(add(name, target), 400, (name, target))
+        line = next(r["line"] for r in unhole.record_overview(second) if r["target"] == "10.0.0.3")
+        self.assertEqual(post("/api/record/remove", kind="host", line=line), (200, {"ok": True}), "der er stadig en IPv6-adresse")
+        self.assertEqual(post("/api/record/remove", kind="host", line="fd00::3 printer.lan")[1].get("note"), "Disse aliaser virker ikke længere: foto.lan")
+        self.assertEqual(post("/api/record/remove", kind="host", line=line)[0], 400, "findes ikke mere")
+        self.assertEqual(post("/api/record/remove", kind="alias", line="foto.lan,printer.lan")[0], 200)
+        self.assertEqual(main.cfg["cnames"], ["f,foto.lan"])
+        self.assertEqual(main.cfg["hosts"], second.cfg["hosts"])
 
     def test_device_overview(self):
         main = self.node(groups=["Default", "TV"], clients={TV.upper(): ["TV"], "10.0.0.7": ["TV"], "10.1.0.0/16": ["Default", "TV"]})

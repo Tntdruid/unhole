@@ -64,6 +64,12 @@ check "TCP over IPv6"                    '^[0-9.]+$'            "$(ask @$S6 iana
 check "Stort svar skifter til TCP"       'retrying in TCP mode' "$(ask @$S4 . DNSKEY +dnssec +bufsize=512)"
 check "DNSSEC: gyldigt domæne"           'flags:.* ad[ ;]'      "$(ask @$S4 iana.org A +dnssec)"
 check "DNSSEC: forfalsket afvises"       'status: SERVFAIL'     "$(ask @$S4 dnssec-failed.org A)"
+# Opslag med TC-flaget sat er ugyldigt. Unbounds afvisning skal nå klienten med det samme
+check "Ugyldigt opslag afvises straks"   '^1$'                  "$(docker exec $SRV python3 -c '
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(3)
+s.sendto(b"\0\1\3\0\0\1\0\0\0\0\0\0\4iana\3org\0\0\1\0\1", ("127.0.0.1", 53))
+print(s.recv(512)[3] & 15)' 2>&1 | tail -1)"
 check "Blokeret A"                       '^0\.0\.0\.0$'         "$(ask @$S4 www.example.org A +short)"
 check "Blokeret AAAA"                    '^::$'                 "$(ask @$S6 www.example.org AAAA +short)"
 check "Lokalt navn"                      "^$C4\$"               "$(ask @$S4 klient.lan A +short)"

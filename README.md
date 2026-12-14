@@ -63,7 +63,7 @@ docker compose restart
 Nøglen bliver prøvet først og gemmes i `data/opnsense.key`, som kun root kan læse. Certifikatet skal være gyldigt. Har
 OPNsense et selvsigneret, så læg det i `data/` og skriv filnavnet i `ca_cert` under `opnsense` i `data/config.json`.
 
-Navne i `hosts` vinder over navne fra DHCP. Svarer OPNsense ikke, bruges de sidst hentede navne.
+Dine egne navne på siden **Navne** (`hosts` i indstillingerne) vinder over navne fra DHCP. Svarer OPNsense ikke, bruges de sidst hentede navne.
 
 ## Grupper
 
@@ -99,6 +99,7 @@ Alt ligger i `data/config.json`. Genstart efter ændringer.
 | `domains` | `{"domain", "action": "allow"/"deny", "kind": "exact"/"regex", "enabled", "groups"}`. Tilladt vinder altid |
 | `groups` | Navne. Den første gælder for klienter, der ikke er nævnt |
 | `clients` | MAC-adresse, IP eller net → grupper |
+| `names` | MAC-adresse, IP eller net → dit eget navn på websiden |
 | `hosts`, `cnames` | Lokale navne som i Pi-hole: `"10.10.1.19 pc.lan pc"` og `"web.lan,pc.lan"` |
 | `opnsense` | `url`, `domain`, `leases` (dynamiske leases med) og `ca_cert` |
 | `update_hour` | Klokketime, hvor listerne hentes |

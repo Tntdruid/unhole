@@ -60,6 +60,7 @@ DEFAULTS = {
     "lists": [{"url": "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"}],
     "domains": [],
     "clients": {},
+    "names": {},
     "hosts": [],
     "cnames": [],
     "follow": "",
@@ -462,6 +463,7 @@ class Policy:
         self.by_net.sort(key=lambda x: -x[0].prefixlen)
         self.decide = functools.lru_cache(maxsize=20000)(self._decide)
 
+        self.names = {who.lower().replace("-", ":"): name for who, name in cfg["names"].items()}
         self.forward, self.reverse, self.alias = {}, {}, {}
         self.mac_names = dict(line.split()[1:] for line in dhcp_hosts if line.startswith("#"))
         dhcp_hosts = [line for line in dhcp_hosts if not line.startswith("#")]
@@ -690,7 +692,7 @@ def setup_opnsense(cfg, url, domain):
 
 # --- Flere servere ----------------------------------------------------------
 
-SYNC_FIELDS = ("groups", "lists", "domains", "clients", "hosts", "cnames")
+SYNC_FIELDS = ("groups", "lists", "domains", "clients", "names", "hosts", "cnames")
 
 
 def signature(key, *parts):
@@ -1112,7 +1114,9 @@ class Upstream(asyncio.DatagramProtocol):
         if len(data) < 12:
             return
         entry = self.pending.get(data[0] << 8 | data[1])
-        if entry and not entry[0].done() and data[12:len(entry[1]) + 12].lower() == entry[1]:
+        # Et ugyldigt opslag afviser Unbound med kun en header, altså uden spørgsmålet
+        refused = len(data) == 12 and data[3] & 15
+        if entry and not entry[0].done() and (refused or data[12:len(entry[1]) + 12].lower() == entry[1]):
             entry[0].set_result(data)
 
     def error_received(self, exc):
@@ -1158,6 +1162,8 @@ class Upstream(asyncio.DatagramProtocol):
                     reply = await asyncio.wait_for(self._tcp(buf), left)
                 else:
                     reply = await self._udp(buf, q, left)
+                if len(reply) == 12:
+                    return make_reply(buf, q, reply[3] & 15)
                 return bytes(buf[:2]) + reply[2:]
             except (OSError, asyncio.IncompleteReadError):
                 await asyncio.sleep(min(0.25, max(0.0, left)))
@@ -1285,6 +1291,10 @@ class Server:
             log.warning("Ugyldig regex sprunget over: %s", bad)
 
     def name_of(self, client, ips):
+        """Dit eget navn til enheden, ellers det fra netværket."""
+        own = next((self.policy.names[who] for who in (client, *ips) if who in self.policy.names), None)
+        if own:
+            return own
         reverse = self.policy.reverse
         for ip in ips:
             host = reverse.get(ip) or self.neighbours.name(ip, reverse)
@@ -1506,13 +1516,15 @@ def group_overview(server):
         client = owner.get(who, who)
         ips = seen.get(client, [])
         shown.add(client)
-        name = who if "/" in who else server.name_of(client, ips if MAC_RE.match(who) else [who, *ips])
+        name = policy.names.get(who, who) if "/" in who else server.name_of(client, ips if MAC_RE.match(who) else [who, *ips])
         devices.append({"id": who, "name": name, "ips": ips, "groups": groups_of(groups, names), "own": True})
     for client, ips in seen.items():
         if client not in shown:
             mask = policy.client_mask(ips[0], client)
             devices.append({"id": client, "name": server.name_of(client, ips), "ips": ips, "own": False,
                             "groups": [g for i, g in enumerate(names) if mask >> i & 1]})
+    for d in devices:
+        d["label"] = next((policy.names[who] for who in (d["id"], *d["ips"]) if who in policy.names), "")
     devices.sort(key=lambda d: (d["name"] == d["id"], d["name"]))
     return {"groups": names, "devices": devices, "lists": lists}
 
@@ -1597,15 +1609,117 @@ def change_member(server, kind, item, group, on):
 
 
 def forget_client(server, who):
-    """Enheden følger igen den første gruppe eller det net, den er på."""
+    """Enheden mister sit navn og følger igen den første gruppe eller det net, den er på."""
+    who = client_key(who)
     with server.cfg.lock:
-        clients = server.cfg["clients"]
-        keep = {k: v for k, v in clients.items() if client_key(k) != client_key(who)}
-        if len(keep) == len(clients):
-            return False
-        server.cfg.data["clients"] = keep
+        found = False
+        for field in ("clients", "names"):
+            keep = {k: v for k, v in server.cfg[field].items() if client_key(k) != who}
+            found = found or len(keep) < len(server.cfg[field])
+            server.cfg.data[field] = keep
+        if found:
+            save_config(server)
+    return found
+
+
+def name_client(server, who, name):
+    """Dit eget navn til en enhed på websiden. Et tomt navn fjerner det igen."""
+    who, name = client_key(who), " ".join(name.split())
+    if len(name) > 60 or not name.isprintable():
+        raise ValueError("Navnet må højst være på 60 tegn")
+    with server.cfg.lock:
+        same = {who, *(server.stats.devices().get(who, []) if MAC_RE.match(who) else [])}
+        names = {k: v for k, v in server.cfg["names"].items() if client_key(k) not in same}
+        if name:
+            names[who] = name
+        server.cfg.data["names"] = names
         save_config(server)
     return True
+
+
+HOST_RE = re.compile(r"(?=.{1,253}$)(?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\.)*(?!\d+$)[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$")
+
+
+def local_name(name):
+    name = name.strip().lower().rstrip(".")
+    if not HOST_RE.match(name):
+        raise ValueError("Ugyldigt navn: %s" % (name or "(tomt)"))
+    return name
+
+
+def record_overview(server):
+    """Lokale navne: dine egne, som kan fjernes, og dem fra OPNsense."""
+    cfg, policy = server.cfg, server.policy
+    out = []
+    with cfg.lock:
+        for line in cfg["hosts"]:
+            ip, *names = line.split()
+            out.append({"names": names, "target": ip, "kind": "host", "line": line})
+        for line in cfg["cnames"]:
+            parts = [p.strip() for p in line.split(",")]
+            end = -2 if parts[-1].isdigit() else -1
+            out.append({"names": parts[:end], "target": parts[end], "kind": "alias", "line": line})
+    for line in server.kea.hosts:
+        if not line.startswith("#"):
+            ip, *names = line.split()
+            # Et navn, du selv har givet en anden adresse, bliver ikke brugt herfra
+            used = [n for n in names if ipaddress.ip_address(ip) in policy.forward.get(n.lower(), [])]
+            if used:
+                out.append({"names": used, "target": ip, "kind": "dhcp"})
+    return sorted(out, key=lambda r: (r["kind"] == "dhcp", r["names"][:1], r["target"]))
+
+
+def add_record(server, name, target):
+    """Et navn med en IP-adresse som mål er en adresse. Med et andet navn som mål er det et alias."""
+    name, target, cfg = local_name(name), target.strip(), server.cfg
+    try:
+        ip = ipaddress.ip_address(target)
+    except ValueError:
+        ip = None
+    if ip is not None and (getattr(ip, "scope_id", None) or ip.is_unspecified or ip.is_multicast):
+        raise ValueError("Adressen kan ikke bruges: %s" % target)
+    with cfg.lock:
+        policy = server.policy
+        own = {h.lower().rstrip(".") for line in cfg["hosts"] for h in line.split()[1:]}
+        if name in policy.alias:
+            raise ValueError("%s er allerede et alias for %s. Fjern det først" % (name, policy.alias[name]))
+        if ip is not None:
+            # DHCP's adresser viger for dine egne, så kun dine egne kan være der i forvejen
+            same = [a for a in policy.forward.get(name, []) if name in own and a.version == ip.version]
+            if ip in same:
+                raise ValueError("%s peger allerede på %s" % (name, ip))
+            cfg["hosts"].append("%s %s" % (ip, name))
+            save_config(server)
+            if same:
+                return {"note": "%s har nu flere adresser: %s" % (name, ", ".join(map(str, [*same, ip])))}
+            return True
+        target = local_name(target)
+        if name in own:
+            raise ValueError("%s har allerede en adresse. Fjern den først" % name)
+        end = target
+        for _ in range(8):
+            if end == name:
+                raise ValueError("Et alias kan ikke pege på sig selv")
+            end = policy.alias.get(end, end)
+        if end not in policy.forward:
+            raise ValueError("unhole kender ikke %s. Et alias skal pege på et navn, der står på listen" % target)
+        cfg["cnames"].append("%s,%s" % (name, target))
+        save_config(server)
+    return True
+
+
+def remove_record(server, kind, line):
+    field = {"host": "hosts", "alias": "cnames"}[kind]
+    with server.cfg.lock:
+        keep = [x for x in server.cfg[field] if x != line]
+        if len(keep) == len(server.cfg[field]):
+            return False
+        before = server.policy
+        server.cfg.data[field] = keep
+        save_config(server)
+        # Aliaser, der nu peger ud i ingenting, bliver spurgt ude i byen som alle andre navne
+        gone = sorted(a for a, t in server.policy.alias.items() if t in before.forward and t not in server.policy.forward)
+    return {"note": "Disse aliaser virker ikke længere: " + ", ".join(gone)} if gone else True
 
 
 def set_rules(server, rules):
@@ -1708,6 +1822,8 @@ def make_web(server, password):
                 self.send(200, server.stats.recent(server.name_of, args.get("search", "")[:100], args.get("status", "")))
             elif url.path == "/api/groups":
                 self.send(200, group_overview(server))
+            elif url.path == "/api/records":
+                self.send(200, record_overview(server))
             elif url.path == "/api/domains":
                 self.send(200, [dict(d, kind=d.get("kind", "exact"), shown=rule_name(d)[0], tree=rule_name(d)[1],
                                      groups=groups_of(d.get("groups"), server.cfg["groups"]))
@@ -1780,6 +1896,12 @@ def make_web(server, password):
                 return change_member(server, body["kind"], body["id"], body["group"], bool(body["on"]))
             elif self.path == "/api/client/forget":
                 return forget_client(server, body["id"])
+            elif self.path == "/api/client/name":
+                return name_client(server, body["id"], body["name"])
+            elif self.path == "/api/record":
+                return add_record(server, body["name"], body["target"])
+            elif self.path == "/api/record/remove":
+                return remove_record(server, body["kind"], body["line"])
             else:
                 return False
             return True
