@@ -202,7 +202,7 @@ class Api(http.server.BaseHTTPRequestHandler):
         raw = json.dumps({"data": {"ip_address": "'$H4'", "ingress_port": 63001}} if fine else {}).encode()
         self.send_response(200 if fine else 403); self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
 http.server.HTTPServer(("", 80), Api).serve_forever()' >/dev/null
-inside() { docker exec $SUPER wget -qO- "http://$H4:63001/$1" 2>&1; }
+inside() { docker exec $SUPER wget -qO- "http://$H4:63001/${1:-}" 2>&1; }
 wait_for "App: websiden åbner, når Home Assistant er klar" 60 "inside | grep '<title>unhole'"
 check "App: data uden adgangskode"       '"unbound": \{"running": true' "$(inside api/summary)"
 check "App: andre bliver afvist"         '^000$' \
