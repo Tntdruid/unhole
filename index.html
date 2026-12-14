@@ -329,7 +329,8 @@ const row = (...cells) => el("tr", {}, ...cells);
 const fill = (id, rows, empty, cols) => $(id).replaceChildren(...(rows.length ? rows : [row(el("td", {colSpan:cols, textContent:t(empty)}))]));
 
 async function call(path, body) {
-  const r = await fetch(path, body ? {method:"POST", headers:{"X-Unhole":"1"}, body:JSON.stringify(body)} : {});
+  // Relativt, så siden også virker inde i Home Assistant, hvor den ikke ligger i roden
+  const r = await fetch("." + path, body ? {method:"POST", headers:{"X-Unhole":"1"}, body:JSON.stringify(body)} : {});
   const j = await r.json();
   if (!r.ok) throw new Error(server(j.error));
   return j;

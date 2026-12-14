@@ -19,6 +19,17 @@ devices ──► unhole (port 53) ──► Unbound (127.0.0.1:5335) ──► 
 - **Only answers your own network:** private addresses, devices on the same network, and what you add to `allow_from`.
 - **Web page in English and Danish.** It follows the language of your browser.
 
+## Home Assistant
+
+If Home Assistant OS is the only server you have, unhole can run there as an app (formerly add-on), on a PC or a 64-bit
+Raspberry Pi.
+
+[![Add to Home Assistant](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2FTntdruid%2Funhole)
+
+Press the button, or add `https://github.com/Tntdruid/unhole` under **Settings → Apps → App store → ⋮ → Repositories**. Then
+install **unhole** and start it. The web page opens in Home Assistant with no extra password. The rest is in
+[DOCS.md](DOCS.md).
+
 ## Try it next to Pi-hole
 
 Use a separate machine, or an LXC/VM, with Docker on the same network as your devices. Ports 53, 5335 and 8080 must be free.

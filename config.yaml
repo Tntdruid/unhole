@@ -1,0 +1,26 @@
+# The app in Home Assistant. It builds the Dockerfile in this folder.
+name: unhole
+version: "0.5"
+slug: unhole
+description: DNS blocker for the whole network, with its own Unbound
+url: https://github.com/Tntdruid/unhole
+arch:
+  - amd64
+  - aarch64
+startup: services
+# Otherwise unhole only sees the address of Docker and not the IP and MAC of the devices
+host_network: true
+ingress: true
+ingress_port: 0
+panel_icon: mdi:shield-check
+# Made again by itself after a restore, or only statistics
+backup_exclude:
+  - gravity.bin
+  - lists/*
+  - stats.db*
+schema:
+  opnsense_url: url?
+  opnsense_domain: str?
+  opnsense_key: password?
+  opnsense_secret: password?
+  opnsense_ca: str?

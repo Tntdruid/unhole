@@ -18,6 +18,24 @@ enheder ──► unhole (port 53) ──► Unbound (127.0.0.1:5335) ──► 
 - **Websiden findes på dansk og engelsk** og følger sproget i din browser.
 - **Svarer kun eget netværk:** private adresser, enheder på samme net og det, der står i `allow_from`.
 
+## Home Assistant
+
+Er Home Assistant OS den eneste server, du har, kan unhole køre der som app (før kaldt add-on), på en pc eller en 64-bit
+Raspberry Pi.
+
+[![Add to Home Assistant](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2FTntdruid%2Funhole)
+
+Tryk på knappen, eller tilføj `https://github.com/Tntdruid/unhole` under **Indstillinger → Apps → App store → ⋮ →
+Repositories**. Installér så **unhole**, og start den.
+
+1. Websiden åbnes i Home Assistant uden ekstra adgangskode. Slå **Vis i sidepanel** til, så den står i menuen.
+2. Giv Home Assistant en fast IP-adresse, og prøv fra en computer: `nslookup doubleclick.net <IP på Home Assistant>`. Svaret
+   skal være `0.0.0.0`, når listerne er hentet.
+3. Sæt adressen som den eneste DNS-server i din routers DHCP.
+
+Hele netværket mangler DNS, mens Home Assistant genstarter. AdGuard Home og andre DNS-apps skal stoppes først, for de bruger
+samme port.
+
 ## Prøv den ved siden af Pi-hole
 
 Brug en ny maskine eller LXC/VM med Docker på samme netværk som enhederne. Port 53, 5335 og 8080 skal være ledige.

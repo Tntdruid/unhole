@@ -1,0 +1,16 @@
+configuration:
+  opnsense_url:
+    name: Adresse på OPNsense
+    description: Kun hvis du har en OPNsense-firewall med Kea DHCP. Så henter unhole navnene på dine enheder derfra. Eksempel - https://192.168.1.1
+  opnsense_domain:
+    name: Lokalt domæne
+    description: Det domæne, dine enheder bruger, fx home.arpa
+  opnsense_key:
+    name: API-nøgle til OPNsense
+    description: Fra System → Access → Users, til en bruger, der kun har adgang til Kea DHCP.
+  opnsense_secret:
+    name: API-hemmelighed til OPNsense
+    description: Hører til API-nøglen.
+  opnsense_ca:
+    name: Certifikat fra OPNsense
+    description: Kun hvis OPNsense bruger et selvsigneret certifikat. Indsæt certifikatets tekst (PEM), ikke den private nøgle.

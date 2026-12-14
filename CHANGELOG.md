@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5 (2026-12-14)
+
+- unhole can be installed as an app in Home Assistant OS.
+- A clear message when another DNS server already uses the port.
+- The health check runs every 10 seconds, so a restart is seen as ready sooner.
+
 ## 0.4 (2026-12-14)
 
 - Lists of web addresses, such as OpenPhish, now work. Only addresses that point to the front page of a site are used.

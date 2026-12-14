@@ -20,6 +20,22 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: python tests/test_unhole.py -v
 
+  home-assistant:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: frenck/action-addon-linter@v2
+        with:
+          path: .
+      - name: Read the app with Home Assistant's own code
+        run: >
+          docker run --rm --network none --entrypoint python3 -v "$PWD:/r:ro" -w /usr/src/supervisor -e PYTHONPATH=/usr/src/supervisor
+          ghcr.io/home-assistant/amd64-hassio-supervisor:latest /r/tests/home_assistant.py
+      # Home Assistant bygger selv billedet. amd64 bygges i jobbet "linux"
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - run: docker buildx build --platform linux/arm64 .
+
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 15

@@ -1,0 +1,16 @@
+configuration:
+  opnsense_url:
+    name: OPNsense address
+    description: Only if you have an OPNsense firewall with Kea DHCP. unhole then gets the names of your devices from it. Example - https://192.168.1.1
+  opnsense_domain:
+    name: Local domain
+    description: The domain your devices use, e.g. home.arpa
+  opnsense_key:
+    name: OPNsense API key
+    description: From System → Access → Users, for a user that only has access to Kea DHCP.
+  opnsense_secret:
+    name: OPNsense API secret
+    description: Belongs to the API key.
+  opnsense_ca:
+    name: OPNsense certificate
+    description: Only if OPNsense uses a self-signed certificate. Paste the text of the certificate (PEM), not the private key.

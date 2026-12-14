@@ -1153,6 +1153,106 @@ class ImportTests(Base):
         self.assertIsNone(p.decide("a.dk", p.client_mask("10.0.0.9", PC)))
 
 
+class HomeAssistant(Base):
+    def options(self, **options):
+        with open(os.path.join(self.tmp.name, "options.json"), "w", encoding="utf-8") as f:
+            json.dump(options, f)
+        unhole.home_assistant_options(self.cfg)
+        return unhole.Config(self.tmp.name)["opnsense"]
+
+    def test_options(self):
+        self.assertEqual(self.options()["url"], "")
+        self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "opnsense.key")))
+        got = self.options(opnsense_url="https://opn/", opnsense_domain="lan", opnsense_key=" k ", opnsense_secret="s=1", opnsense_ca=None)
+        self.assertEqual((got["url"], got["domain"], got["ca_cert"], got["leases"]), ("https://opn", "lan", "", True))
+        self.assertEqual(unhole.Kea(self.cfg).credentials(), ("k", "s=1"))
+        self.assertEqual(self.options(opnsense_domain="lan")["url"], "", "ryddes feltet, spørges OPNsense ikke mere")
+
+    @unittest.skipUnless(shutil.which("openssl"), "kræver openssl")
+    def test_certificate_without_line_breaks(self):
+        pem, key = (os.path.join(self.tmp.name, n) for n in ("x.pem", "x.key"))
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=opn", "-keyout", key, "-out", pem],
+                       check=True, capture_output=True)
+        with open(pem, encoding="utf-8") as f:
+            text = f.read()
+        saved = os.path.join(self.tmp.name, "opnsense-ca.pem")
+        for given in (text, text.replace("\n", " "), text.replace("\n", "")):
+            self.assertEqual(self.options(opnsense_url="https://opn", opnsense_ca=given)["ca_cert"], "opnsense-ca.pem")
+            with open(saved, encoding="utf-8") as f:
+                self.assertEqual(f.read().split(), text.split())
+        for bad in ("vrøvl", "-----BEGIN CERTIFICATE-----AAAA-----END CERTIFICATE-----", text[:200]):
+            self.assertEqual(self.options(opnsense_url="https://opn", opnsense_ca=bad)["ca_cert"], "", bad)
+
+    def test_web_only_for_home_assistant(self):
+        with socket.create_server(("127.0.0.1", 0)) as s:
+            port = s.getsockname()[1]
+        asked = []
+
+        class Supervisor(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                asked.append((self.path, self.headers["Authorization"]))
+                body = json.dumps({"result": "ok", "data": {"ip_address": "127.0.0.1", "ingress_port": port}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+        api = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Supervisor)
+        threading.Thread(target=api.serve_forever, daemon=True).start()
+        self.addCleanup(api.server_close)
+        self.addCleanup(api.shutdown)
+        stats = unhole.Stats(os.path.join(self.tmp.name, "stats.db"), 7)
+        self.addCleanup(stats.stop)
+        server = unhole.Server(self.cfg, stats, None)
+
+        def call(path, body=None, headers=()):
+            r = urllib.request.Request("http://127.0.0.1:%d%s" % (port, path), data=body, headers=dict(headers))
+            with urllib.request.urlopen(r, timeout=5) as f:
+                return f.status, dict(f.headers), f.read()
+        for only, fine in (("127.0.0.1", True), ("172.30.32.2", False)):
+            web = unhole.home_assistant_web(server, "nøgle".encode().hex(), "http://127.0.0.1:%d" % api.server_port, only)
+            try:
+                if not fine:
+                    for path in ("/", "/api/summary", "/api/sync"):
+                        with self.assertRaises(OSError):
+                            call(path)
+                    continue
+                status, headers, body = call("/")
+                self.assertEqual((status, headers["X-Frame-Options"]), (200, "SAMEORIGIN"), "vises i en ramme hos Home Assistant")
+                self.assertIn(b"unhole", body)
+                self.assertEqual(call("/api/summary")[0], 200)
+                with self.assertRaises(urllib.error.HTTPError) as e:
+                    call("/api/pause", b'{"seconds":60}')
+                self.assertEqual(e.exception.code, 403)
+                self.assertEqual(call("/api/pause", b'{"seconds":60}', {"X-Unhole": "1"})[0], 200)
+            finally:
+                web.shutdown()
+                web.server_close()
+        self.assertEqual(asked[0], ("/addons/self/info", "Bearer " + "nøgle".encode().hex()))
+
+    def test_page_works_in_a_subfolder(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:
+            page = f.read()
+        self.assertEqual(re.findall(r"fetch\((.{6})", page), ['"." + '])
+        self.assertFalse(re.findall(r"""(?:href|src|action)=["']/""", page))
+
+    def test_version_follows_the_changelog(self):
+        """Home Assistant tilbyder kun en opdatering, når tallet i config.yaml ændres."""
+        read = lambda name: open(os.path.join(ROOT, name), encoding="utf-8").read()     # noqa: SIM115
+        self.assertEqual(re.search(r'^version: "(.+)"$', read("config.yaml"), re.M)[1],
+                         re.search(r"^## (\d\S*)", read("CHANGELOG.md"), re.M)[1])
+
+    def test_every_option_is_explained(self):
+        names = lambda name, start: re.findall(r"^  (\w+):", open(os.path.join(ROOT, name), encoding="utf-8")     # noqa: SIM115
+                                               .read().split(start + ":\n")[1], re.M)
+        wanted = names("config.yaml", "schema")
+        self.assertEqual(len(wanted), 5)
+        for language in ("en", "da"):
+            self.assertEqual(names("translations/%s.yaml" % language, "configuration"), wanted)
+
+
 class Danish(unittest.TestCase):
     """Websiden er skrevet på engelsk med en dansk ordbog. En glemt tekst ville stå på engelsk midt i det danske."""
 

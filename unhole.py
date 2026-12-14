@@ -2086,6 +2086,7 @@ def remove_rule(server, domain, action, kind):
 
 
 def make_web(server, password):
+    """Uden adgangskode (None) er det Home Assistant, der har logget brugeren ind. Se home_assistant_web()."""
     class Handler(BaseHTTPRequestHandler):
         timeout = 30
         nonce = None
@@ -2098,7 +2099,7 @@ def make_web(server, password):
                 body = json.dumps(body, ensure_ascii=False).encode("utf-8")
             self.send_response(code)
             for k, v in (("Content-Type", ctype), ("Content-Length", str(len(body))), ("Cache-Control", "no-store"),
-                         ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY"), *extra):
+                         ("X-Content-Type-Options", "nosniff"), ("X-Frame-Options", "DENY" if password is not None else "SAMEORIGIN"), *extra):
                 self.send_header(k, v)
             if self.nonce:
                 self.send_header("X-Unhole-Signature", signature(server.sync.key(), self.nonce, code, body))
@@ -2112,6 +2113,8 @@ def make_web(server, password):
             return self.nonce is not None
 
         def allowed(self):
+            if password is None:
+                return True
             kind, _, value = self.headers.get("Authorization", "").partition(" ")
             try:
                 given = base64.b64decode(value).decode("utf-8").partition(":")[2] if kind.lower() == "basic" else ""
@@ -2257,6 +2260,69 @@ def make_web(server, password):
     return Handler
 
 
+# --- App i Home Assistant ---------------------------------------------------
+
+def home_assistant_options(cfg):
+    """Det, der er udfyldt på appens side i Home Assistant, gælder frem for config.json."""
+    with open(os.path.join(cfg.dir, "options.json"), encoding="utf-8") as f:
+        options = {k: str(v or "").strip() for k, v in json.load(f).items()}
+    url, ca = options.get("opnsense_url", "").rstrip("/"), options.get("opnsense_ca", "")
+    if ca:
+        # Feltet i Home Assistant har kun én linje, så linjeskiftene er væk
+        found = re.search(r"-----BEGIN CERTIFICATE-----(.+?)-----END CERTIFICATE-----", ca, re.S)
+        try:
+            pem = ssl.DER_cert_to_PEM_cert(base64.b64decode("".join((found.group(1) if found else ca).split()), validate=True))
+            ssl.create_default_context(cadata=pem)
+        except (ValueError, ssl.SSLError):
+            log.warning("The OPNsense certificate in the configuration cannot be read")
+            ca = ""
+        else:
+            write_atomic(os.path.join(cfg.dir, "opnsense-ca.pem"), pem.encode())
+    if url:
+        write_atomic(os.path.join(cfg.dir, "opnsense.key"), ("key=%s\nsecret=%s\n" % (
+            options.get("opnsense_key", ""), options.get("opnsense_secret", ""))).encode(), 0o600)
+    cfg.data["opnsense"] = dict(cfg["opnsense"], url=url, domain=options.get("opnsense_domain", ""),
+                                ca_cert="opnsense-ca.pem" if ca else "")
+    cfg.save()
+
+
+def home_assistant_web(server, token, api="http://supervisor", only=None):
+    """Websiden i Home Assistants menu. Home Assistant tjekker, hvem du er, og sender kun administratorer videre.
+    Derfor må ingen andre end Home Assistant selv kunne komme ind ad denne vej."""
+    request = urllib.request.Request(api + "/addons/self/info", headers={"Authorization": "Bearer " + token})
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=10) as r:
+        info = json.loads(r.read())["data"]
+    only = only or socket.gethostbyname("supervisor")
+
+    class Web(ThreadingHTTPServer):
+        daemon_threads = True
+
+        def verify_request(self, request, client_address):
+            return clean_ip(client_address[0]) == only
+
+    web = Web((info["ip_address"], info["ingress_port"]), make_web(server, None))
+    threading.Thread(target=web.serve_forever, daemon=True).start()
+    log.info("The web page is ready in Home Assistant")
+    return web
+
+
+async def home_assistant(server, token):
+    """Home Assistant kan være optaget, mens den starter. DNS skal virke imens."""
+    web = None
+    try:
+        while True:
+            if not web:
+                try:
+                    web = await server.loop.run_in_executor(None, home_assistant_web, server, token)
+                except (OSError, ValueError, KeyError, TypeError) as e:
+                    log.warning("Could not open the web page in Home Assistant, trying again: %s", e)
+            await asyncio.sleep(5 if not web else 3600)
+    finally:
+        if web:
+            web.shutdown()
+            web.server_close()
+
+
 # --- Import fra Pi-hole -----------------------------------------------------
 
 def import_pihole(cfg, base, password=None):
@@ -2348,30 +2414,45 @@ def use_own_dns(cfg, busy=None):
 
 
 async def serve(cfg, conf):
+    token = os.environ.get("SUPERVISOR_TOKEN")
+    if token:
+        home_assistant_options(cfg)
     stats = Stats(os.path.join(cfg.dir, "stats.db"), cfg["retention_days"])
     server = Server(cfg, stats, Upstream("127.0.0.1", cfg["upstream_port"]))
     server.unbound = Unbound(conf)
     server.sync.key()   # laver nøglen første gang, så den er klar til den næste server
-    await server.start(cfg["dns_port"])
+    try:
+        await server.start(cfg["dns_port"])
+    except OSError as e:
+        stats.stop()
+        raise SystemExit("Port %d: %s. Is another DNS server, such as AdGuard Home, running on this machine?"
+                         % (cfg["dns_port"], e.strerror or e)) from None
     use_own_dns(cfg, threading.get_ident())
-    handler = make_web(server, load_password(cfg))
-    web = ThreadingHTTPServer(("", cfg["web_port"]), handler)
-    web.daemon_threads = True
-    threading.Thread(target=web.serve_forever, daemon=True).start()
-    log.info("DNS on port %d, web page on port %d, %d domains on the lists",
-             cfg["dns_port"], cfg["web_port"], server.gravity.n)
+    web = None
+    if token:
+        page = home_assistant(server, token)
+        log.info("DNS on port %d, %d domains on the lists", cfg["dns_port"], server.gravity.n)
+    else:
+        handler = make_web(server, load_password(cfg))
+        web = ThreadingHTTPServer(("", cfg["web_port"]), handler)
+        web.daemon_threads = True
+        threading.Thread(target=web.serve_forever, daemon=True).start()
+        page = server.cert.run(handler)
+        log.info("DNS on port %d, web page on port %d, %d domains on the lists",
+                 cfg["dns_port"], cfg["web_port"], server.gravity.n)
     stop = asyncio.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         server.loop.add_signal_handler(sig, stop.set)
     jobs = [asyncio.create_task(server.unbound.run()), asyncio.create_task(server.housekeeping()),
-            asyncio.create_task(server.follow()), asyncio.create_task(server.cert.run(handler)),
+            asyncio.create_task(server.follow()), asyncio.create_task(page),
             asyncio.create_task(stop.wait())]
     # Dør en af opgaverne uventet, stopper vi, så Docker kan starte forfra
     done, _ = await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
     for job in jobs:
         job.cancel()
     await server.unbound.stop()
-    web.shutdown()
+    if web:
+        web.shutdown()
     stats.stop()
     for job in done:
         if job.exception():

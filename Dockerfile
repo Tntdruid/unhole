@@ -6,5 +6,5 @@ COPY unhole.py index.html unbound.conf ./
 RUN unbound-checkconf /app/unbound.conf
 ENV PYTHONUNBUFFERED=1 UNHOLE_DATA=/data
 VOLUME /data
-HEALTHCHECK --interval=60s --timeout=10s --start-period=30s CMD nslookup use-application-dns.net 127.0.0.1 2>&1 | grep -q NXDOMAIN
+HEALTHCHECK --interval=10s --timeout=5s --start-period=30s --retries=6 CMD nslookup use-application-dns.net 127.0.0.1 2>&1 | grep -q NXDOMAIN
 ENTRYPOINT ["python3", "/app/unhole.py"]

@@ -6,15 +6,16 @@ cd "$(dirname "$0")/.." || exit 1
 
 NET=unhole-test SRV=unhole-test-server SRV2=unhole-test-second SLOW=unhole-test-slow CLI=unhole-test-client
 PEBBLE=unhole-test-pebble CHALL=unhole-test-challenge CF=unhole-test-cloudflare
-DATA=$(mktemp -d) DATA2=$(mktemp -d)
+APP=unhole-test-app SUPER=unhole-test-supervisor
+DATA=$(mktemp -d) DATA2=$(mktemp -d) DATA3=$(mktemp -d)
 S4=172.30.53.2 S6=fd53::2 S6B=fd53::53 C4=172.30.53.3 C6=fd53::3 C6B=fd53::beef
 S6P=2a0f:53::2 C6P=2a0f:53::beef
 failed=0
 
 cleanup() {
-    docker rm -f $SRV $SRV2 $SLOW $CLI $PEBBLE $CHALL $CF >/dev/null 2>&1
+    docker rm -f $SRV $SRV2 $SLOW $CLI $PEBBLE $CHALL $CF $APP $SUPER >/dev/null 2>&1
     docker network rm $NET >/dev/null 2>&1
-    sudo rm -rf "$DATA" "$DATA2"
+    sudo rm -rf "$DATA" "$DATA2" "$DATA3"
 }
 trap cleanup EXIT
 
@@ -187,7 +188,32 @@ check "Stopper pænt"                     '^0 [0-9]$'            "$(docker inspe
 check "Nummer to svarer, når den første er nede" '^[0-9.]+$'   "$(ask @$T4 ietf.org A +short +time=5 +tries=3)"
 check "Nummer to blokerer stadig"        '^0\.0\.0\.0$'         "$(ask @$T4 iana.org A +short)"
 
+# Som app i Home Assistant: en falsk Supervisor fortæller, hvor websiden skal være, og kun den må komme ind
+H4=172.30.53.30 V4=172.30.53.31
+echo '{}' | sudo tee "$DATA3/options.json" >/dev/null
+docker run -d --name $APP --init --network $NET --ip $H4 --add-host supervisor:$V4 --security-opt seccomp=unconfined \
+    -e SUPERVISOR_TOKEN=hemmelig -v "$DATA3:/data" unhole >/dev/null
+wait_for "App: DNS virker, før Home Assistant er klar" 60 "ask @$H4 example.com A +short | grep -qE '^[0-9.]+\$'"
+docker run -d --name $SUPER --network $NET --ip $V4 --entrypoint python3 unhole -c '
+import http.server, json
+class Api(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        fine = self.headers["Authorization"] == "Bearer hemmelig" and self.path == "/addons/self/info"
+        raw = json.dumps({"data": {"ip_address": "'$H4'", "ingress_port": 63001}} if fine else {}).encode()
+        self.send_response(200 if fine else 403); self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
+http.server.HTTPServer(("", 80), Api).serve_forever()' >/dev/null
+inside() { docker exec $SUPER wget -qO- "http://$H4:63001/$1" 2>&1; }
+wait_for "App: websiden åbner, når Home Assistant er klar" 60 "inside | grep '<title>unhole'"
+check "App: data uden adgangskode"       '"unbound": \{"running": true' "$(inside api/summary)"
+check "App: andre bliver afvist"         '^000$' \
+    "$(docker exec $CLI curl -s -m 5 -o /dev/null -w '%{http_code}' "http://$H4:63001/api/summary")"
+check "App: ingen webside uden om Home Assistant" '^000$' \
+    "$(docker exec $CLI curl -s -m 5 -o /dev/null -w '%{http_code}' "http://$H4:8080/")"
+check "App: optaget port forklares"      'Is another DNS server, such as AdGuard Home' \
+    "$(docker run --rm --network container:$APP unhole 2>&1)"
+
 if [[ $failed == 1 ]]; then
+    echo "--- log app ---"; docker logs $APP 2>&1 | tail -30
     echo "--- log 2 ---"; docker logs $SRV2 2>&1 | tail -30
     echo "--- log ---"; docker logs $SRV 2>&1 | tail -60
 fi
