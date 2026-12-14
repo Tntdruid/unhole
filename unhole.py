@@ -157,8 +157,8 @@ def error_reply(buf, rcode):
     return struct.pack("!6H", qid, 0x8080 | (flags & 0x7900) | rcode, 0, 0, 0, 0)
 
 
-def cname_targets(buf):
-    """Alle CNAME-mål i et svar, så sporing skjult bag et alias også bliver fundet."""
+def records(buf, wanted):
+    """Alle svar af én type: navnet for CNAME, ellers de rå data."""
     out = []
     try:
         qd, an = struct.unpack_from("!2H", buf, 4)
@@ -169,12 +169,17 @@ def cname_targets(buf):
             pos = read_name(buf, pos)[1]
             rtype, _cls, _ttl, rdlen = struct.unpack_from("!HHIH", buf, pos)
             pos += 10
-            if rtype == CNAME:
-                out.append(read_name(buf, pos)[0])
+            if rtype == wanted:
+                out.append(read_name(buf, pos)[0] if rtype == CNAME else bytes(buf[pos:pos + rdlen]))
             pos += rdlen
     except (DNSError, struct.error):
         pass
     return out
+
+
+def cname_targets(buf):
+    """Alle CNAME-mål i et svar, så sporing skjult bag et alias også bliver fundet."""
+    return records(buf, CNAME)
 
 
 def reverse_ip(name):
@@ -1959,12 +1964,53 @@ def import_pihole(cfg, base, password=None):
 
 # --- Opstart ----------------------------------------------------------------
 
+def own_addresses(cfg, host, family=0):
+    """Spørg unhole på denne maskine. Er navnet blokeret, spørges Unbound, for det er unhole selv, der skal bruge det."""
+    out = []
+    for qtype, version in ((A, socket.AF_INET), (AAAA, socket.AF_INET6)):
+        for port in (cfg["dns_port"], cfg["upstream_port"]) if family in (0, version) else ():
+            try:
+                ask = os.urandom(2) + struct.pack("!5H", 0x0100, 1, 0, 0, 0) + write_name(host.rstrip(".").lower())
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                    s.settimeout(9)     # lidt længere end unhole selv venter på Unbound
+                    s.connect(("127.0.0.1", port))
+                    s.send(ask + struct.pack("!2H", qtype, 1))
+                    reply = s.recv(4096)
+            except (OSError, ValueError, DNSError):
+                break
+            found = [ipaddress.ip_address(raw) for raw in records(reply, qtype)] if reply[:2] == ask[:2] else []
+            if not any(ip.is_unspecified for ip in found):
+                out += map(str, found)
+                break
+    return out
+
+
+def use_own_dns(cfg, busy=None):
+    """Lad unhole slå navne op hos sig selv. Maskinens egen DNS kan være en anden server, der er slukket.
+    busy er den tråd, der selv skal svare på opslagene og derfor ikke kan vente på dem."""
+    system = socket.getaddrinfo
+
+    def lookup(host, port, family=0, type=0, proto=0, flags=0):     # pylint: disable=redefined-builtin
+        ips = []
+        if isinstance(host, str) and "." in host and threading.get_ident() != busy:     # uden punktum er det fx localhost
+            try:
+                ipaddress.ip_address(host.split("%")[0])
+            except ValueError:
+                ips = own_addresses(cfg, host, family)
+        if ips:
+            return [found for ip in ips for found in system(ip, port, family, type, proto, flags)]
+        return system(host, port, family, type, proto, flags)
+
+    socket.getaddrinfo = lookup
+
+
 async def serve(cfg, conf):
     stats = Stats(os.path.join(cfg.dir, "stats.db"), cfg["retention_days"])
     server = Server(cfg, stats, Upstream("127.0.0.1", cfg["upstream_port"]))
     server.unbound = Unbound(conf)
     server.sync.key()   # laver nøglen første gang, så den er klar til den næste server
     await server.start(cfg["dns_port"])
+    use_own_dns(cfg, threading.get_ident())
     web = ThreadingHTTPServer(("", cfg["web_port"]), make_web(server, load_password(cfg)))
     web.daemon_threads = True
     threading.Thread(target=web.serve_forever, daemon=True).start()
@@ -2006,6 +2052,7 @@ def main():
     elif args.follow:
         setup_follow(cfg, args.follow)
     elif args.update:
+        use_own_dns(cfg)
         sys.exit(0 if build_gravity(cfg) else 1)
     else:
         asyncio.run(serve(cfg, args.unbound_conf))

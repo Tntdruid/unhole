@@ -42,7 +42,8 @@ cat > "$DATA/config.json" <<EOF
 {"domains": [{"domain": "(^|\\\\.)example\\\\.org\$", "action": "deny", "kind": "regex"}],
  "hosts": ["$C4 klient.lan klient"]}
 EOF
-docker run -d --name $SRV --network $NET --ip $S4 --ip6 $S6 --cap-add NET_ADMIN \
+# Maskinens DNS er død med vilje: unhole skal kunne hente sine lister ved at spørge sig selv
+docker run -d --name $SRV --network $NET --ip $S4 --ip6 $S6 --dns 192.0.2.53 --cap-add NET_ADMIN \
     -e UNHOLE_PASSWORD=test -v "$DATA:/data" unhole >/dev/null || exit 1
 docker run -d --name $CLI --network $NET --ip $C4 --ip6 $C6 --cap-add NET_ADMIN alpine:3 sleep 3600 >/dev/null || exit 1
 docker exec $CLI apk add --no-cache -q bind-tools curl iproute2 jq || exit 1

@@ -505,6 +505,45 @@ class ServerTests(Base):
         self.assertNotIn("ny.example", [r[0] for r in rules((await run("/api/domains"))[1])])
 
 
+class OwnDns(Base):
+    """Pi-hole blev slukket, og unhole spurgte stadig den, når den selv skulle hente navne og lister."""
+    config, server, start_fake = ServerTests.config, ServerTests.server, ServerTests.start_fake
+
+    @aio
+    async def test_own_lookups_do_not_need_the_dns_of_the_machine(self):
+        await self.server()
+        real, asked = socket.getaddrinfo, []
+
+        def machine(host, *args, **kw):
+            if not host[0].isdigit() and ":" not in host:
+                asked.append(host)
+                raise socket.gaierror(-3, "Try again")
+            return real(host, *args, **kw)
+        self.addCleanup(setattr, socket, "getaddrinfo", real)
+        socket.getaddrinfo = machine
+        self.cfg.data.update(dns_port=self.port, upstream_port=self.up_port)
+        unhole.use_own_dns(self.cfg, threading.get_ident())
+
+        def look(host, family=0):
+            try:
+                return sorted({a[4][0] for a in socket.getaddrinfo(host, 443, family, socket.SOCK_STREAM)})
+            except socket.gaierror:
+                return "fejl"
+        run = functools.partial(asyncio.get_running_loop().run_in_executor, None, look)
+        self.assertEqual(await run("lists.example"), ["192.0.2.1"])
+        self.assertEqual(await run("ads.example"), ["192.0.2.1"], "egne opslag bliver ikke blokeret")
+        self.assertEqual(await run("web.lan", socket.AF_INET), ["10.10.1.19"], "lokalt navn gennem et alias")
+        self.assertEqual(await run("pc.lan", socket.AF_INET6), ["fd00::19"])
+        self.assertEqual(await run("10.0.0.1"), ["10.0.0.1"])
+        self.assertEqual(asked, [])
+        # Kan unhole ikke selv finde navnet, er maskinens DNS stadig en reserve
+        self.assertEqual(await run("kun-ipv4.example", socket.AF_INET6), "fejl")
+        self.assertEqual(await run("localhost"), "fejl")
+        self.assertEqual(asked, ["kun-ipv4.example", "localhost"])
+        self.assertEqual(await run("x" * 64 + ".example"), "fejl", "ugyldigt navn")
+        self.assertEqual(look("i-serverens-egen-tråd.example"), "fejl", "må ikke vente på sig selv")
+
+
 class PasswordTests(Base):
     def test_generated_once_and_never_empty(self):
         password = unhole.load_password(self.cfg)
