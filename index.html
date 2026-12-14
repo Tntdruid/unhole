@@ -300,7 +300,7 @@ const queries = attempt(async () => {
   fill("queries", list.map(q => row(el("td", {textContent:at(q.ts)}),
     el("td", {className:"name"}, q.name || ".", el("small", {textContent:q.types.join(", ") + (q.count > 1 ? ` · ${num(q.count)} gange siden ${at(q.first)}` : "")})), el("td", {className:"name", title:q.ip, textContent:q.client}),
     el("td", {}, STATUS[q.status], el("small", {textContent:q.reason || Math.round(q.ms) + " ms"})),
-    el("td", {}, q.status === "local" || q.status === "error" ? "" : ruleButton(q.name, q.status)))), "Ingen forespørgsler fundet", 5);
+    el("td", {}, !q.name || q.status === "local" || q.status === "error" ? "" : ruleButton(q.name, q.status)))), "Ingen forespørgsler fundet", 5);
 });
 let typing;
 $("search").oninput = () => { clearTimeout(typing); typing = setTimeout(queries, 250); };

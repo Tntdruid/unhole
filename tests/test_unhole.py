@@ -417,6 +417,15 @@ class ServerTests(Base):
         self.assertEqual(await self.ask("a.example"), (2, []))
         self.assertEqual(self.s.upstream.pending, {})
 
+    def test_root_is_not_a_visited_domain(self):
+        """Firewallens kontrol hvert minut spørger efter roden og stod som en tom linje i Mest besøgte."""
+        stats = unhole.Stats(os.path.join(self.tmp.name, "stats.db"), 7)
+        for name in ("", "", "a.example"):
+            stats.add(time.time(), PC, "10.0.0.1", name, 2, "ok", "", 1.0)
+        stats.stop()
+        out = stats.summary(24, lambda client, ips: client)
+        self.assertEqual((out["top"], out["total"]), ([{"name": "a.example", "total": 1}], 3))
+
     @aio
     async def test_stats_merge_by_mac(self):
         await self.server()

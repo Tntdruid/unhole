@@ -1043,7 +1043,7 @@ class Stats:
                            "SELECT client, count(*), sum(status='blocked') FROM queries WHERE ts>=? "
                            "GROUP BY client ORDER BY 2 DESC LIMIT 100", (since,))]
             top = {s: [{"name": n, "total": c} for n, c in db.execute(
-                "SELECT name, count(*) FROM queries WHERE ts>=? AND status=? GROUP BY name ORDER BY 2 DESC LIMIT 15",
+                "SELECT name, count(*) FROM queries WHERE ts>=? AND status=? AND name<>'' GROUP BY name ORDER BY 2 DESC LIMIT 15",
                 (since, s))] for s in ("ok", "blocked")}
         finally:
             db.close()
