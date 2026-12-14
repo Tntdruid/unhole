@@ -205,6 +205,7 @@ http.server.HTTPServer(("", 80), Api).serve_forever()' >/dev/null
 inside() { docker exec $SUPER wget -qO- "http://$H4:63001/${1:-}" 2>&1; }
 wait_for "App: websiden åbner, når Home Assistant er klar" 60 "inside | grep '<title>unhole'"
 check "App: data uden adgangskode"       '"unbound": \{"running": true' "$(inside api/summary)"
+check "Rodserverne kan nås"              '"dns_error": ""'      "$(inside api/summary)"
 check "App: andre bliver afvist"         '^000$' \
     "$(docker exec $CLI curl -s -m 5 -o /dev/null -w '%{http_code}' "http://$H4:63001/api/summary")"
 check "App: ingen webside uden om Home Assistant" '^000$' \

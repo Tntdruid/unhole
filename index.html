@@ -59,6 +59,7 @@ nav a:hover { color:var(--ink) } nav a[aria-current] { color:var(--ink); font-we
   <button id="pause">Pause 5 min</button>
 </header>
 <nav aria-label="Pages"><a href="#/overview">Overview</a><a href="#/queries">Queries</a><a href="#/rules">Rules</a><a href="#/groups">Groups</a><a href="#/names">Names</a><a href="#/lists">Lists</a></nav>
+<p id="alarm" role="alert" class="warn" hidden></p>
 <p id="error" role="alert" hidden></p>
 
 <div id="tab-overview">
@@ -265,6 +266,8 @@ const DA = {
 // Beskeder fra serveren er altid på engelsk. Venstre side er et regulært udtryk for hele beskeden
 const DA_SERVER = [
   ["no answer from Unbound", "intet svar fra Unbound"],
+  ["Another DNS server answers instead of the root servers, so names cannot be looked up. A firewall, the router or the internet provider redirects DNS. Make an exception for this machine", "En anden DNS-server svarer i stedet for rodserverne, så navne kan ikke slås op. En firewall, routeren eller internetudbyderen omdirigerer DNS. Lav en undtagelse for denne maskine"],
+  ["The root servers do not answer, so names cannot be looked up. The internet is down, or something blocks DNS on port 53 for this machine", "Rodserverne svarer ikke, så navne kan ikke slås op. Internettet er nede, eller noget spærrer for DNS på port 53 for denne maskine"],
   ["list", "liste"],
   ["domain", "domæne"],
   ["rule: (.+)", "regel: $1"],
@@ -382,6 +385,7 @@ const refresh = attempt(async () => {
     data.sync.error ? t("cannot sync from the main server: {0}", server(data.sync.error)) : "", ...data.sync.followers.map(f => f.age < 120 ? t("{0} is in sync", f.ip) : t("{0} has not synced for {1} min", f.ip, Math.round(f.age / 60))),
     data.names_error ? t("cannot get names from OPNsense: {0}", server(data.names_error)) : "",
     data.cert_error ? t("cannot renew the certificate: {0}", server(data.cert_error)) : ""].filter(Boolean).join(" · ");
+  $("alarm").hidden = !data.dns_error; $("alarm").textContent = server(data.dns_error || "");
   $("pause").textContent = t(data.paused ? "Turn on again" : "Pause 5 min"); $("update").disabled = data.updating;
   if (tab() === "lists" && shownLists !== data.updated) showLists();
   if (tab() !== "overview") return;

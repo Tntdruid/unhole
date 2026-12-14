@@ -1153,6 +1153,81 @@ class ImportTests(Base):
         self.assertIsNone(p.decide("a.dk", p.client_mask("10.0.0.9", PC)))
 
 
+class RootCheckTests(unittest.TestCase):
+    def root(self, flags):
+        """En server på en ledig port. flags er de to bytes i svaret, der siger, hvem der svarer. None svarer ikke."""
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(s.close)
+        s.bind(("127.0.0.1", 0))
+
+        def run():
+            try:
+                while True:
+                    data, addr = s.recvfrom(4096)
+                    self.assertEqual(data[2] & 1, 0, "må ikke bede om et opslag")
+                    if flags:
+                        s.sendto(data[:2] + flags + data[4:], addr)
+            except OSError:
+                pass
+        threading.Thread(target=run, daemon=True).start()
+        return s.getsockname()
+
+    def test_who_answers(self):
+        real, other, silent = self.root(b"\x84\0"), self.root(b"\x80\x80"), self.root(None)
+        check = unhole.RootCheck()
+        for roots, wanted in (([real, real], ""), ([real, silent], ""), ([other, other], check.REDIRECTED), ([real, other], check.REDIRECTED),
+                              ([silent], check.SILENT), ([("ikke en adresse", 53), real], "")):
+            check.ROOTS = roots
+            self.assertEqual(check.ask(0.3), wanted, roots)
+
+    def test_forgets_wrong_answers_when_redirect_is_gone(self):
+        check, answers = unhole.RootCheck(), []
+        check.ask = lambda: answers.pop(0)
+        self.assertTrue(check.due())
+        answers[:] = ["", check.SILENT, "", check.REDIRECTED, check.REDIRECTED, ""]
+        self.assertEqual([check.refresh() for _ in range(6)], [False] * 5 + [True])
+        self.assertFalse(check.due())
+        check.error = check.SILENT
+        check.last -= 30
+        self.assertTrue(check.due(), "advarslen skal hurtigt væk igen")
+
+    @aio
+    async def test_planned_restart_is_not_an_error(self):
+        started, stop = [], []
+
+        class Process:
+            pid = 1
+
+            def __init__(self):
+                self.done = asyncio.Event()
+
+            async def wait(self):
+                await self.done.wait()
+                return 0
+
+            def terminate(self):
+                stop.append(1)
+                self.done.set()
+
+        async def start(*args):
+            started.append(Process())
+            return started[-1]
+        real = asyncio.create_subprocess_exec
+        asyncio.create_subprocess_exec = start
+        self.addCleanup(setattr, asyncio, "create_subprocess_exec", real)
+        unbound = unhole.Unbound("x")
+        unbound.restart()
+        job = asyncio.create_task(unbound.run())
+        await asyncio.sleep(0.05)
+        unbound.restart()
+        await asyncio.sleep(0.05)
+        self.assertEqual((len(started), len(stop), unbound.restarts), (2, 1, 0))
+        started[-1].done.set()
+        await asyncio.sleep(0.3)
+        self.assertEqual((len(started), unbound.restarts), (3, 1), "et rigtigt stop tælles stadig")
+        job.cancel()
+
+
 class HomeAssistant(Base):
     def options(self, **options):
         with open(os.path.join(self.tmp.name, "options.json"), "w", encoding="utf-8") as f:
@@ -1276,6 +1351,10 @@ class Danish(unittest.TestCase):
         self.assertEqual(sorted(used - set(self.words) - {"unhole", "Status", "Pause 5 min", "Regex", "Alias"}), [])
         for en, da in self.words.items():
             self.assertEqual(sorted(re.findall(r"\{\d\}", en)), sorted(re.findall(r"\{\d\}", da)), en)
+
+    def test_warning_about_dns(self):
+        for text in (unhole.RootCheck.REDIRECTED, unhole.RootCheck.SILENT):
+            self.assertTrue(any(en.fullmatch(text) for en, _ in self.server), text)
 
     def test_every_error_from_the_server(self):
         with open(os.path.join(ROOT, "unhole.py"), encoding="utf-8") as f:

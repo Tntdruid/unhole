@@ -119,6 +119,9 @@ Some devices always ask `8.8.8.8` or another DNS server. If you have an OPNsense
 [os-unhole](https://github.com/Tntdruid/os-unhole) sends their queries to unhole too. It removes its own rules if unhole
 stops answering.
 
+unhole must be able to reach the root servers itself. If a firewall or the internet provider redirects its DNS, the web page
+shows a warning, and the machine needs an exception.
+
 ## Lists
 
 Add, turn off and remove lists on the **Lists** page. Paste a link to a hosts file or a plain list of domains. A new list

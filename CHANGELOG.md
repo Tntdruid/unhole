@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6 (2026-12-14)
+
+- The web page warns when a firewall, router or internet provider redirects DNS, or when the root servers do not answer.
+  unhole recovers by itself when it is fixed.
+
 ## 0.5 (2026-12-14)
 
 - unhole can be installed as an app in Home Assistant OS.

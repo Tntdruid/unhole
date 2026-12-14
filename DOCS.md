@@ -37,6 +37,12 @@ Set DNS in your router back to what it was. Your devices then work as before, wi
 | `Port 53: Address already in use` | Another DNS server is running, most often AdGuard Home |
 | `Could not open the web page in Home Assistant, trying again` | Home Assistant is still starting. DNS works in the meantime |
 
+If nothing can be looked up and the web page warns that **another DNS server answers instead of the root servers**, something
+on your network or at your internet provider redirects DNS. unhole asks the root servers itself, so it must be allowed to. On
+your own firewall, make an exception for the IP address of Home Assistant. With the OPNsense plugin
+[os-unhole](https://github.com/Tntdruid/os-unhole) it is the field **Exceptions**. The warning goes away by itself within a
+minute.
+
 A page that stopped working can be found under **Queries**. Press **Allow** next to the blocked domain.
 
 ## Names from OPNsense

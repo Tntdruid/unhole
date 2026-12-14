@@ -34,6 +34,7 @@ import os
 import queue
 import re
 import secrets
+import select
 import signal
 import socket
 import sqlite3
@@ -1471,6 +1472,7 @@ class Unbound:
 
     def __init__(self, conf):
         self.conf, self.restarts, self.proc, self.since = conf, 0, None, 0
+        self.planned = False
 
     async def run(self):
         delay = 0.1
@@ -1481,6 +1483,9 @@ class Unbound:
                 self.since = time.time()
                 log.info("Unbound started (pid %d)", self.proc.pid)
                 code = await self.proc.wait()
+                if self.planned:
+                    self.planned = False
+                    continue
                 log.error("Unbound stopped with code %s", code)
             except OSError as e:
                 log.error("Could not start Unbound: %s", e)
@@ -1492,6 +1497,11 @@ class Unbound:
             await asyncio.sleep(delay)
             delay = min(delay * 4, 30)
 
+    def restart(self):
+        if self.proc:
+            self.planned = True
+            self.proc.terminate()
+
     async def stop(self):
         if self.proc:
             self.proc.terminate()
@@ -1499,6 +1509,66 @@ class Unbound:
                 await asyncio.wait_for(self.proc.wait(), 5)
             except asyncio.TimeoutError:
                 self.proc.kill()
+
+
+class RootCheck:
+    """Kan vi tale med de rigtige rodservere? Omdirigerer en firewall eller udbyder DNS, svarer en anden i deres sted.
+    Så kan Unbound ikke slå noget op, og brugeren ser kun SERVFAIL."""
+
+    ROOTS = [(ip, 53) for ip in ("198.41.0.4", "192.36.148.17", "193.0.14.129", "199.7.83.42",
+                                 "2001:503:ba3e::2:30", "2001:7fe::53", "2001:7fd::1", "2001:500:9f::42")]
+    REDIRECTED = ("Another DNS server answers instead of the root servers, so names cannot be looked up. A firewall, "
+                  "the router or the internet provider redirects DNS. Make an exception for this machine")
+    SILENT = ("The root servers do not answer, so names cannot be looked up. The internet is down, or something blocks "
+              "DNS on port 53 for this machine")
+
+    def __init__(self):
+        self.error, self.last = "", -1e9
+
+    def due(self):
+        return time.monotonic() - self.last > (25 if self.error else 600)
+
+    def ask(self, timeout=3):
+        """Spørg efter rodzonen uden at bede om hjælp til opslaget. Kun en ægte rodserver svarer selv for den (AA)."""
+        query, sockets, answers = os.urandom(2) + struct.pack("!5H", 0, 1, 0, 0, 0) + b"\0" + struct.pack("!2H", 6, 1), [], []
+        try:
+            for address in self.ROOTS:
+                s = socket.socket(socket.AF_INET6 if ":" in address[0] else socket.AF_INET, socket.SOCK_DGRAM)
+                sockets.append(s)
+                try:
+                    s.connect(address)      # så kommer kun svar fra den adresse igennem
+                    s.send(query)
+                except OSError:
+                    sockets.pop().close()
+            end, waiting = time.monotonic() + timeout, list(sockets)
+            while waiting and time.monotonic() < end:
+                for s in select.select(waiting, [], [], max(0, end - time.monotonic()))[0]:
+                    waiting.remove(s)
+                    try:
+                        reply = s.recv(4096)
+                    except OSError:
+                        continue
+                    if len(reply) >= 12 and reply[:2] == query[:2]:
+                        answers.append(bool(reply[2] & 4))
+        finally:
+            for s in sockets:
+                s.close()
+        return self.SILENT if not answers else "" if all(answers) else self.REDIRECTED
+
+    def refresh(self):
+        """Returnerer True, når en omdirigering er væk igen."""
+        self.last, old = time.monotonic(), self.error
+        try:
+            self.error = self.ask()
+        except OSError as e:
+            log.warning("Could not check the root servers: %s", e)
+            return False
+        if self.error != old:
+            if self.error:
+                log.warning(self.error)
+            else:
+                log.info("The root servers answer again")
+        return old == self.REDIRECTED and not self.error
 
 
 # --- DNS-server -------------------------------------------------------------
@@ -1577,6 +1647,7 @@ class Server:
         self.kea = Kea(cfg)
         self.sync = Sync(cfg)
         self.cert = Certificate(cfg)
+        self.roots = RootCheck()
         self.reload()
 
     def reload(self, gravity=False):
@@ -1742,6 +1813,8 @@ class Server:
                 task.add_done_callback(self.tasks.discard)
             if self.kea.due():
                 await self.loop.run_in_executor(None, self.update_names)
+            if self.roots.due() and await self.loop.run_in_executor(None, self.roots.refresh) and self.unbound:
+                self.unbound.restart()      # den husker ellers de forkerte svar i op til et kvarter
             await asyncio.sleep(30)
 
     async def follow(self):
@@ -2161,7 +2234,7 @@ def make_web(server, password):
                 u = server.unbound
                 data.update(gravity=server.gravity.n, lists=server.gravity.info["lists"],
                             names=len(server.policy.forward), names_error=server.kea.lasting_error(),
-                            cert_error=server.cert.error,
+                            cert_error=server.cert.error, dns_error=server.roots.error,
                             sync=server.sync.status(),
                             updated=server.gravity.info["time"], updating=server.updating,
                             paused=max(0, round(server.paused_until - time.time())),

@@ -115,6 +115,9 @@ Nogle enheder spørger altid `8.8.8.8` eller en anden DNS-server. Har du en OPNs
 [os-unhole](https://github.com/Tntdruid/os-unhole) også deres opslag til unhole. Det fjerner selv sine regler, hvis
 unhole holder op med at svare.
 
+unhole skal selv kunne nå rodserverne. Omdirigerer en firewall eller internetudbyderen dens DNS, viser websiden en
+advarsel, og så skal maskinen undtages.
+
 ## Lister
 
 Tilføj, slå fra og fjern lister på siden **Lister**. Indsæt et link til en hosts-fil eller en ren liste med domæner. En ny
