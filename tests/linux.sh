@@ -119,7 +119,7 @@ docker rm -f $SLOW >/dev/null
 
 # Server nummer to, som følger den første
 T4=172.30.53.4
-check "Nummer to får adgang"             'Det virker: [0-9]+ lister og 1 regler' \
+check "Nummer to får adgang"             'It works: [0-9]+ lists and 1 rules' \
     "$(sudo cat "$DATA/sync.key" | docker run --rm -i --network $NET -v "$DATA2:/data" unhole --follow http://$S4:8080 2>&1)"
 docker run -d --name $SRV2 --network $NET --ip $T4 -e UNHOLE_PASSWORD=test -v "$DATA2:/data" unhole >/dev/null
 wait_for "Nummer to blokerer efter samme regler" 60 "ask @$T4 www.example.org A +short | grep -qx 0.0.0.0"

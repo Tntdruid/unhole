@@ -3,10 +3,10 @@ services:
     build: .
     container_name: unhole
     restart: unless-stopped
-    # Nødvendigt: ellers ser unhole kun Dockers egen adresse og ikke enhedernes IP og MAC
+    # Required: otherwise unhole only sees the address of Docker and not the IP and MAC of the devices
     network_mode: host
     environment:
-      TZ: Europe/Copenhagen
-      # UNHOLE_PASSWORD: "..."   # ellers laves en i data/password
+      TZ: Europe/Copenhagen      # your time zone
+      # UNHOLE_PASSWORD: "..."   # otherwise one is made in data/password
     volumes:
       - ./data:/data

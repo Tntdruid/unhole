@@ -1,10 +1,10 @@
 <!DOCTYPE html>
-<html lang="da">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>unhole</title>
-<link rel="icon" href="data:,">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 64 64%22%3E%3Cpath d=%22M14 24v10a18 18 0 0 0 36 0V24%22 fill=%22none%22 stroke=%22%232a78d6%22 stroke-width=%2211%22 stroke-linecap=%22round%22/%3E%3Ccircle cx=%2232%22 cy=%2215%22 r=%227%22 fill=%22%23e34948%22/%3E%3C/svg%3E">
 <style>
 :root { color-scheme: light dark;
   --page:#f9f9f9; --surface:#fff; --ink:#191919; --ink2:#666; --grid:#e7e7e7; --axis:#c2c2c2; --ok:#2a78d6; --blocked:#e34948; }
@@ -15,6 +15,7 @@ body { margin:0; background:var(--page); color:var(--ink); font:15px/1.45 system
 main { max-width:1120px; margin:0 auto; padding:20px 16px 48px }
 header { display:flex; flex-wrap:wrap; gap:8px 12px; align-items:center; margin-bottom:16px }
 h1 { font-size:20px; margin:0 } h2 { font-size:15px; margin:0 0 10px }
+h1 { display:flex; align-items:center; gap:8px } h1 svg { width:28px; height:28px }
 #state { color:var(--ink2); flex:1 1 220px }
 button,select,input { font:inherit; color:var(--ink); background:var(--surface); border:1px solid var(--axis); border-radius:6px; padding:5px 10px }
 button { cursor:pointer } button:hover { border-color:var(--ink2) }
@@ -53,101 +54,276 @@ nav a:hover { color:var(--ink) } nav a[aria-current] { color:var(--ink); font-we
 <body>
 <main>
 <header>
-  <h1>unhole</h1><span id="state" role="status">Henter…</span>
+  <h1><svg viewBox="0 0 64 64" aria-hidden="true"><path d="M14 24v10a18 18 0 0 0 36 0V24" fill="none" stroke="#2a78d6" stroke-width="11" stroke-linecap="round"/><circle cx="32" cy="15" r="7" fill="#e34948"/></svg> unhole</h1><span id="state" role="status">Loading…</span>
+  <button id="lang"></button>
   <button id="pause">Pause 5 min</button>
 </header>
-<nav aria-label="Sider"><a href="#overblik">Overblik</a><a href="#foresporgsler">Forespørgsler</a><a href="#regler">Regler</a><a href="#grupper">Grupper</a><a href="#navne">Navne</a><a href="#lister">Lister</a></nav>
+<nav aria-label="Pages"><a href="#/overview">Overview</a><a href="#/queries">Queries</a><a href="#/rules">Rules</a><a href="#/groups">Groups</a><a href="#/names">Names</a><a href="#/lists">Lists</a></nav>
 <p id="error" role="alert" hidden></p>
 
-<div id="tab-overblik">
+<div id="tab-overview">
 <section class="tiles" id="tiles"></section>
-<section><div class="head"><h2>Forespørgsler over tid</h2>
-  <select id="hours" aria-label="Periode"><option value="24">Seneste døgn</option><option value="168">Seneste uge</option></select></div>
-  <div class="legend"><span><i style="background:var(--ok)"></i>Tilladt</span><span><i style="background:var(--blocked)"></i>Blokeret</span></div>
-  <div id="chart"><svg id="svg" role="img" aria-label="Forespørgsler over tid"></svg><div id="tip" hidden></div></div>
+<section><div class="head"><h2>Queries over time</h2>
+  <select id="hours" aria-label="Period"><option value="24">Last 24 hours</option><option value="168">Last week</option></select></div>
+  <div class="legend"><span><i style="background:var(--ok)"></i>Allowed</span><span><i style="background:var(--blocked)"></i>Blocked</span></div>
+  <div id="chart"><svg id="svg" role="img" aria-label="Queries over time"></svg><div id="tip" hidden></div></div>
 </section>
-<section><h2>Klienter</h2><div class="scroll"><table><thead><tr><th>Klient</th><th class="n">Forespørgsler</th><th class="n">Blokeret</th></tr></thead><tbody id="clients"></tbody></table></div></section>
+<section><h2>Clients</h2><div class="scroll"><table><thead><tr><th>Client</th><th class="n">Queries</th><th class="n">Blocked</th></tr></thead><tbody id="clients"></tbody></table></div></section>
 <div class="two">
-  <section><h2>Mest besøgte</h2><table><tbody id="top"></tbody></table></section>
-  <section><h2>Mest blokerede</h2><table><tbody id="topblocked"></tbody></table></section>
+  <section><h2>Most visited</h2><table><tbody id="top"></tbody></table></section>
+  <section><h2>Most blocked</h2><table><tbody id="topblocked"></tbody></table></section>
 </div>
 </div>
 
-<div id="tab-foresporgsler" hidden>
-<section><div class="head"><h2>Seneste forespørgsler</h2><button id="again">Opdatér</button></div>
-  <div class="filters"><input id="search" type="search" placeholder="Søg domæne eller IP" aria-label="Søg domæne eller IP">
-    <select id="status" aria-label="Status"><option value="">Alle</option><option value="blocked">Blokeret</option><option value="ok">Tilladt</option><option value="local">Lokal</option><option value="error">Fejl</option></select></div>
-  <div class="scroll"><table><thead><tr><th>Tid</th><th>Domæne</th><th>Klient</th><th>Svar</th><th></th></tr></thead><tbody id="queries"></tbody></table></div>
+<div id="tab-queries" hidden>
+<section><div class="head"><h2>Recent queries</h2><button id="again">Refresh</button></div>
+  <div class="filters"><input id="search" type="search" placeholder="Search domain or IP" aria-label="Search domain or IP">
+    <select id="status" aria-label="Status"><option value="">All</option><option value="blocked">Blocked</option><option value="ok">Allowed</option><option value="local">Local</option><option value="error">Error</option></select></div>
+  <div class="scroll"><table><thead><tr><th>Time</th><th>Domain</th><th>Client</th><th>Answer</th><th></th></tr></thead><tbody id="queries"></tbody></table></div>
 </section>
 </div>
 
-<div id="tab-regler" hidden>
-<section><h2>Dine regler</h2>
-  <form class="filters" id="add"><input id="newdomain" placeholder="Tilføj domæne, fx eksempel.dk" aria-label="Domæne" autocapitalize="none" autocomplete="off" spellcheck="false" required>
-    <label><input type="checkbox" id="newtree" checked> Også underdomæner</label>
-    <button value="deny">Blokér</button><button value="allow">Tillad</button></form>
+<div id="tab-rules" hidden>
+<section><h2>Your rules</h2>
+  <form class="filters" id="add"><input id="newdomain" placeholder="Add a domain, e.g. example.com" aria-label="Domain" autocapitalize="none" autocomplete="off" spellcheck="false" required>
+    <label><input type="checkbox" id="newtree" checked> Subdomains too</label>
+    <button value="deny">Block</button><button value="allow">Allow</button></form>
   <p id="note" role="status" hidden></p>
-  <div class="filters"><input id="rulesearch" type="search" placeholder="Søg i regler" aria-label="Søg i regler">
-    <select id="rulekind" aria-label="Vis"><option value="">Alle</option><option value="deny">Blokeret</option><option value="allow">Tilladt</option></select></div>
-  <div class="scroll"><table class="stack"><thead><tr><th>Domæne</th><th>Regel</th><th>Gælder for</th><th></th></tr></thead><tbody id="rules"></tbody></table></div>
+  <div class="filters"><input id="rulesearch" type="search" placeholder="Search rules" aria-label="Search rules">
+    <select id="rulekind" aria-label="Show"><option value="">All</option><option value="deny">Blocked</option><option value="allow">Allowed</option></select></div>
+  <div class="scroll"><table class="stack"><thead><tr><th>Domain</th><th>Rule</th><th>Applies to</th><th></th></tr></thead><tbody id="rules"></tbody></table></div>
   <p id="rulecount" class="hint"></p>
 </section>
 </div>
 
-<div id="tab-grupper" hidden>
-<section><h2>Grupper</h2>
-  <p class="hint">En enhed følger de regler og lister, der har mindst én gruppe til fælles med den.</p>
-  <form class="filters" id="addgroup"><input id="newgroup" placeholder="Ny gruppe, fx Børn" aria-label="Navn på ny gruppe" maxlength="40" autocomplete="off" required>
-    <select id="copygroup" aria-label="Begynd med"></select><button>Opret</button></form>
-  <div class="scroll"><table><thead><tr><th>Gruppe</th><th class="n">Enheder</th><th class="n">Regler</th><th class="n">Lister</th></tr></thead><tbody id="groups"></tbody></table></div>
+<div id="tab-groups" hidden>
+<section><h2>Groups</h2>
+  <p class="hint">A device follows the rules and lists that share at least one group with it.</p>
+  <form class="filters" id="addgroup"><input id="newgroup" placeholder="New group, e.g. Kids" aria-label="Name of the new group" maxlength="40" autocomplete="off" required>
+    <select id="copygroup" aria-label="Start with"></select><button>Create</button></form>
+  <div class="scroll"><table><thead><tr><th>Group</th><th class="n">Devices</th><th class="n">Rules</th><th class="n">Lists</th></tr></thead><tbody id="groups"></tbody></table></div>
 </section>
-<section><h2>Enheder</h2>
-  <div class="filters"><input id="devicesearch" type="search" placeholder="Søg enhed, IP eller gruppe" aria-label="Søg enhed, IP eller gruppe"></div>
-  <div class="scroll"><table class="stack"><thead><tr><th>Enhed</th><th>Grupper</th><th></th></tr></thead><tbody id="devices"></tbody></table></div>
+<section><h2>Devices</h2>
+  <div class="filters"><input id="devicesearch" type="search" placeholder="Search device, IP or group" aria-label="Search device, IP or group"></div>
+  <div class="scroll"><table class="stack"><thead><tr><th>Device</th><th>Groups</th><th></th></tr></thead><tbody id="devices"></tbody></table></div>
 </section>
 </div>
 
-<div id="tab-navne" hidden>
-<section><h2>Lokale navne</h2>
-  <p class="hint">Navne, som kun findes på dit eget net. Peg på en IP-adresse eller på et andet navn på listen.</p>
-  <form class="filters" id="addrecord"><input id="recordname" placeholder="Navn, fx nas.lan" aria-label="Navn" autocapitalize="none" autocomplete="off" spellcheck="false" required>
-    <input id="recordtarget" placeholder="IP-adresse eller andet navn" aria-label="IP-adresse eller andet navn" autocapitalize="none" autocomplete="off" spellcheck="false" required><button>Tilføj</button></form>
+<div id="tab-names" hidden>
+<section><h2>Local names</h2>
+  <p class="hint">Names that only exist on your own network. Point to an IP address or to another name on the list.</p>
+  <form class="filters" id="addrecord"><input id="recordname" placeholder="Name, e.g. nas.lan" aria-label="Name" autocapitalize="none" autocomplete="off" spellcheck="false" required>
+    <input id="recordtarget" placeholder="IP address or another name" aria-label="IP address or another name" autocapitalize="none" autocomplete="off" spellcheck="false" required><button>Add</button></form>
   <p id="recordnote" class="hint" role="status" hidden></p>
-  <div class="filters"><input id="recordsearch" type="search" placeholder="Søg navn eller adresse" aria-label="Søg navn eller adresse">
-    <select id="recordkind" aria-label="Vis"><option value="">Alle</option><option value="own">Dine egne</option><option value="dhcp">Fra OPNsense</option></select></div>
-  <div class="scroll"><table class="stack"><thead><tr><th>Navn</th><th>Peger på</th><th></th></tr></thead><tbody id="records"></tbody></table></div>
+  <div class="filters"><input id="recordsearch" type="search" placeholder="Search name or address" aria-label="Search name or address">
+    <select id="recordkind" aria-label="Show"><option value="">All</option><option value="own">Your own</option><option value="dhcp">From OPNsense</option></select></div>
+  <div class="scroll"><table class="stack"><thead><tr><th>Name</th><th>Points to</th><th></th></tr></thead><tbody id="records"></tbody></table></div>
 </section>
 </div>
 
-<div id="tab-lister" hidden>
-<section><div class="head"><h2>Lister</h2><button id="update">Hent lister nu</button></div>
-  <div class="scroll"><table class="stack"><thead><tr><th>Liste</th><th class="n">Domæner</th><th>Gælder for</th></tr></thead><tbody id="lists"></tbody></table></div></section>
+<div id="tab-lists" hidden>
+<section><div class="head"><h2>Lists</h2><button id="update">Download lists now</button></div>
+  <div class="scroll"><table class="stack"><thead><tr><th>List</th><th class="n">Domains</th><th>Applies to</th></tr></thead><tbody id="lists"></tbody></table></div></section>
 </div>
 </main>
 <script>
 "use strict";
-const $ = id => document.getElementById(id), num = n => (n || 0).toLocaleString("da-DK");
-const STATUS = {ok:"Tilladt", blocked:"Blokeret", local:"Lokal", error:"Fejl"};
+const $ = id => document.getElementById(id), num = n => (n || 0).toLocaleString(LOCALE);
+// Teksten er engelsk i koden. Her er den danske. {0} og {1} er det, der sættes ind
+const DA = {
+  "Loading…": "Henter…",
+  "Pages": "Sider",
+  "Overview": "Overblik",
+  "Queries over time": "Forespørgsler over tid",
+  "Queries": "Forespørgsler",
+  "Rules": "Regler",
+  "Groups": "Grupper",
+  "Names": "Navne",
+  "Lists": "Lister",
+  "Period": "Periode",
+  "Last 24 hours": "Seneste døgn",
+  "Last week": "Seneste uge",
+  "Allowed": "Tilladt",
+  "Blocked": "Blokeret",
+  "Clients": "Klienter",
+  "Client": "Klient",
+  "Most visited": "Mest besøgte",
+  "Most blocked": "Mest blokerede",
+  "Recent queries": "Seneste forespørgsler",
+  "Refresh": "Opdatér",
+  "Search domain or IP": "Søg domæne eller IP",
+  "All": "Alle",
+  "Local": "Lokal",
+  "Error": "Fejl",
+  "Time": "Tid",
+  "Domain": "Domæne",
+  "Answer": "Svar",
+  "Your rules": "Dine regler",
+  "Add a domain, e.g. example.com": "Tilføj domæne, fx eksempel.dk",
+  "Subdomains too": "Også underdomæner",
+  "Block": "Blokér",
+  "Allow": "Tillad",
+  "Search rules": "Søg i regler",
+  "Show": "Vis",
+  "Rule": "Regel",
+  "Applies to": "Gælder for",
+  "A device follows the rules and lists that share at least one group with it.": "En enhed følger de regler og lister, der har mindst én gruppe til fælles med den.",
+  "New group, e.g. Kids": "Ny gruppe, fx Børn",
+  "Name of the new group": "Navn på ny gruppe",
+  "Start with": "Begynd med",
+  "Create": "Opret",
+  "Group": "Gruppe",
+  "Devices": "Enheder",
+  "Search device, IP or group": "Søg enhed, IP eller gruppe",
+  "Device": "Enhed",
+  "Local names": "Lokale navne",
+  "Names that only exist on your own network. Point to an IP address or to another name on the list.": "Navne, som kun findes på dit eget net. Peg på en IP-adresse eller på et andet navn på listen.",
+  "Name, e.g. nas.lan": "Navn, fx nas.lan",
+  "Name": "Navn",
+  "IP address or another name": "IP-adresse eller andet navn",
+  "Add": "Tilføj",
+  "Search name or address": "Søg navn eller adresse",
+  "Your own": "Dine egne",
+  "From OPNsense": "Fra OPNsense",
+  "Points to": "Peger på",
+  "Download lists now": "Hent lister nu",
+  "List": "Liste",
+  "Domains": "Domæner",
+  "Something went wrong: ": "Noget gik galt: ",
+  "Blocking is paused for {0} min": "Blokering på pause i {0} min",
+  "Blocking is on": "Blokering er slået til",
+  "Unbound is running": "Unbound kører",
+  "Unbound is NOT running": "Unbound kører IKKE",
+  "Unbound restarts: {0}": "Genstarter af Unbound: {0}",
+  "downloading lists…": "henter lister…",
+  "follows {0}": "følger {0}",
+  "cannot sync from the main server: {0}": "kan ikke hente fra hovedserveren: {0}",
+  "{0} is in sync": "{0} følger med",
+  "{0} has not synced for {1} min": "{0} har ikke hentet i {1} min",
+  "cannot get names from OPNsense: {0}": "kan ikke hente navne fra OPNsense: {0}",
+  "Turn on again": "Slå til igen",
+  "queries": "forespørgsler",
+  "clients": "klienter",
+  "average response time": "svartid i snit",
+  "errors": "fejl",
+  "domains on lists": "domæner på lister",
+  "blocked ({0}%)": "blokeret ({0} %)",
+  "{0} addresses": "{0} adresser",
+  "No clients yet": "Ingen klienter endnu",
+  "Nothing yet": "Intet endnu",
+  "No groups": "Ingen grupper",
+  "No devices found": "Ingen enheder fundet",
+  "No lists": "Ingen lister",
+  "No names found": "Ingen navne fundet",
+  "No rules found": "Ingen regler fundet",
+  "No queries found": "Ingen forespørgsler fundet",
+  "Same as {0}": "Samme som {0}",
+  "Empty, no blocking": "Tom, uden blokering",
+  "Applies to all new devices": "Gælder for alle nye enheder",
+  "Rename": "Omdøb",
+  "New name for {0}": "Nyt navn til {0}",
+  "Delete": "Slet",
+  "Delete the group {0}?": "Slet gruppen {0}?",
+  "Devices that will move to {0}: {1}.": "Enheder, der flyttes til {0}: {1}.",
+  "No blocking": "Ingen blokering",
+  "not seen yet": "ikke set endnu",
+  "Name for {0}": "Navn til {0}",
+  "Clear the text to use the name from the network again": "Slet teksten for at bruge navnet fra netværket igen",
+  "Forget": "Glem",
+  "Forget {0}? If the device returns, it gets the group {1}.": "Glem {0}? Kommer enheden igen, får den gruppen {1}.",
+  "not downloaded yet": "ikke hentet endnu",
+  "off": "slået fra",
+  "also {0}": "også {0}",
+  "Address": "Adresse",
+  "Remove": "Fjern",
+  "{0} is removed": "{0} er fjernet",
+  "{0} now points to {1}": "{0} peger nu på {1}",
+  "{0} is now allowed": "{0} er nu tilladt",
+  "{0} is now blocked": "{0} er nu blokeret",
+  "Domain and subdomains": "Domæne og underdomæner",
+  "Only this domain": "Kun dette domæne",
+  "Off": "Slået fra",
+  "Remove the rule for {0}": "Fjern reglen for {0}",
+  "Showing the newest {0} of {1} rules. Search to find the rest.": "Viser de nyeste {0} af {1} regler. Søg for at finde resten.",
+  "Rules: {0}": "Regler: {0}",
+  "{0} times since {1}": "{0} gange siden {1}"
+};
+// Beskeder fra serveren er altid på engelsk. Venstre side er et regulært udtryk for hele beskeden
+const DA_SERVER = [
+  ["no answer from Unbound", "intet svar fra Unbound"],
+  ["list", "liste"],
+  ["domain", "domæne"],
+  ["rule: (.+)", "regel: $1"],
+  ["downloaded", "hentet"],
+  ["unchanged", "uændret"],
+  ["(.+), using the old one", "$1, bruger den gamle"],
+  ["new version was empty, using the old one", "ny udgave var tom, bruger den gamle"],
+  ["the list is too big", "listen er for stor"],
+  ["too many queries at once", "for mange samtidige forespørgsler"],
+  ["(.+) - check the API key and its privileges", "$1 - tjek API-nøglen og dens rettigheder"],
+  ["no names in the answer", "ingen navne i svaret"],
+  ["wrong key, or the clocks of the two servers disagree", "forkert nøgle, eller urene på de to servere er uenige"],
+  ["unknown answer - run the same version on both servers", "ukendt svar - kør samme version på begge servere"],
+  ["the main server is empty - keeping the old rules", "hovedserveren er tom - beholder de gamle regler"],
+  ["it follows another server itself", "den følger selv en anden server"],
+  ["The main server does not answer: (.+)", "Hovedserveren svarer ikke: $1"],
+  ["Invalid domain", "Ugyldigt domæne"],
+  ["The rule is saved, but another rule allows (.+), and allowed always wins", "Reglen er gemt, men en anden regel tillader $1, og tilladt vinder altid"],
+  ["The name must be 1-40 characters", "Navnet skal være på 1-40 tegn"],
+  ["There is already a group called (.+)", "Der er allerede en gruppe, der hedder $1"],
+  ["(.+) applies to all new devices and cannot be deleted", "$1 gælder for alle nye enheder og kan ikke slettes"],
+  ["The name can be at most 60 characters", "Navnet må højst være på 60 tegn"],
+  ["Invalid name: (.+)", "Ugyldigt navn: $1"],
+  ["This address cannot be used: (.+)", "Adressen kan ikke bruges: $1"],
+  ["(.+) is already an alias for (.+)\\. Remove it first", "$1 er allerede et alias for $2. Fjern det først"],
+  ["(.+) already points to (.+)", "$1 peger allerede på $2"],
+  ["(.+) now has several addresses: (.+)", "$1 har nu flere adresser: $2"],
+  ["(.+) already has an address\\. Remove it first", "$1 har allerede en adresse. Fjern den først"],
+  ["An alias cannot point to itself", "Et alias kan ikke pege på sig selv"],
+  ["unhole does not know (.+)\\. An alias must point to a name on the list", "unhole kender ikke $1. Et alias skal pege på et navn, der står på listen"],
+  ["These aliases no longer work: (.+)", "Disse aliaser virker ikke længere: $1"],
+  ["Not found", "Findes ikke"]
+].map(([en, da]) => [new RegExp(`^(?:${en})$`), da]);
+const saved = (() => { try { return localStorage.getItem("lang"); } catch { return null; } })();
+const DANISH = (saved || navigator.languages.map(l => l.slice(0, 2)).find(l => l === "da" || l === "en")) === "da", LOCALE = DANISH ? "da-DK" : "en-GB";
+const t = (text, ...args) => ((DANISH && DA[text]) || text).replace(/\{(\d)\}/g, (_, i) => args[i]);
+function server(text) {
+  if (!DANISH || !text) return text || "";
+  const alias = /^alias (\S+) \((.+)\)$/.exec(text);
+  if (alias) return `alias ${alias[1]} (${server(alias[2])})`;
+  const hit = DA_SERVER.find(([en]) => en.test(text));
+  return hit ? text.replace(...hit) : text;
+}
+if (DANISH) {
+  document.documentElement.lang = "da";
+  const walk = document.createTreeWalker(document.querySelector("main"), NodeFilter.SHOW_TEXT);
+  while (walk.nextNode()) { const n = walk.currentNode, key = n.data.trim(); if (DA[key]) n.data = n.data.replace(key, () => DA[key]); }
+  for (const e of document.querySelectorAll("main [placeholder], main [aria-label]")) for (const a of ["placeholder", "aria-label"])
+    if (e.hasAttribute(a)) e.setAttribute(a, t(e.getAttribute(a)));
+}
+$("lang").textContent = DANISH ? "English" : "Dansk"; $("lang").lang = DANISH ? "en" : "da";
+$("lang").onclick = () => { try { localStorage.setItem("lang", DANISH ? "en" : "da"); } catch {} location.reload(); };
+const STATUS = {ok:t("Allowed"), blocked:t("Blocked"), local:t("Local"), error:t("Error")};
 let data = null;
 // Al tekst sættes med textContent: domænenavne kommer udefra og må aldrig blive til HTML
 function el(tag, props = {}, ...kids) { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; }
 const row = (...cells) => el("tr", {}, ...cells);
-const fill = (id, rows, empty, cols) => $(id).replaceChildren(...(rows.length ? rows : [row(el("td", {colSpan:cols, textContent:empty}))]));
+const fill = (id, rows, empty, cols) => $(id).replaceChildren(...(rows.length ? rows : [row(el("td", {colSpan:cols, textContent:t(empty)}))]));
 
 async function call(path, body) {
   const r = await fetch(path, body ? {method:"POST", headers:{"X-Unhole":"1"}, body:JSON.stringify(body)} : {});
   const j = await r.json();
-  if (!r.ok) throw new Error(j.error);
+  if (!r.ok) throw new Error(server(j.error));
   return j;
 }
 function attempt(fn) { return async (...a) => { try { await fn(...a); $("error").hidden = true; }
-  catch (e) { $("error").textContent = "Noget gik galt: " + e.message; $("error").hidden = false; } }; }
+  catch (e) { $("error").textContent = t("Something went wrong: ") + e.message; $("error").hidden = false; } }; }
 
 function ruleButton(name, status) {
   const action = status === "blocked" ? "allow" : "deny";
-  return el("button", {textContent: action === "allow" ? "Tillad" : "Blokér", ariaLabel: (action === "allow" ? "Tillad " : "Blokér ") + name,
+  return el("button", {textContent: t(action === "allow" ? "Allow" : "Block"), ariaLabel: t(action === "allow" ? "Allow" : "Block") + " " + name,
     onclick: attempt(async ev => { const b = ev.currentTarget; await saveRule(name, action, false);
-      b.textContent = action === "allow" ? "Tilladt" : "Blokeret"; b.disabled = true; })});
+      b.textContent = t(action === "allow" ? "Allowed" : "Blocked"); b.disabled = true; })});
 }
 
 function chart() {
@@ -162,7 +338,7 @@ function chart() {
     make("text", {x:L - 8, y:y(i * tick) + 4, "text-anchor":"end"}, num(i * tick));
   }
   const slot = (W - L) / s.length, w = Math.min(24, slot - 2), week = data.step > 3600;
-  const label = ts => new Date(ts * 1000).toLocaleString("da-DK", week ? {weekday:"short", hour:"2-digit"} : {hour:"2-digit", minute:"2-digit"});
+  const label = ts => new Date(ts * 1000).toLocaleString(LOCALE, week ? {weekday:"short", hour:"2-digit"} : {hour:"2-digit", minute:"2-digit"});
   const every = Math.ceil((week ? 80 : 50) / slot);
   const top = (x, a, b, color) => { const h = a - b, r = Math.min(4, h, w / 2);
     if (h > 0) make("path", {d:`M${x},${a}V${b + r}q0,${-r} ${r},${-r}h${w - 2 * r}q${r},0 ${r},${r}V${a}z`, fill:color}); };
@@ -173,7 +349,7 @@ function chart() {
     if (i % every === 0) make("text", {x:L + i * slot + slot / 2, y:H - 5, "text-anchor":"middle"}, label(q.ts));
     const hit = make("rect", {x:L + i * slot, y:0, width:slot, height:H, fill:"transparent"});
     hit.onpointerenter = () => { const t = $("tip"); t.hidden = false;
-      t.replaceChildren(el("b", {textContent:label(q.ts)}), el("br"), `Tilladt: ${num(ok)}`, el("br"), `Blokeret: ${num(q.blocked)}`);
+      t.replaceChildren(el("b", {textContent:label(q.ts)}), el("br"), `${t("Allowed")}: ${num(ok)}`, el("br"), `${t("Blocked")}: ${num(q.blocked)}`);
       t.style.left = Math.max(0, Math.min(W - t.offsetWidth, L + (i + .5) * slot - t.offsetWidth / 2)) + "px"; };
     hit.onpointerleave = () => $("tip").hidden = true;
   });
@@ -182,23 +358,23 @@ function chart() {
 const refresh = attempt(async () => {
   data = await call("/api/summary?hours=" + $("hours").value);
   const u = data.unbound;
-  $("state").textContent = [data.paused ? `Blokering på pause i ${Math.ceil(data.paused / 60)} min` : "Blokering er slået til",
-    u.running ? "Unbound kører" : "Unbound kører IKKE", u.restarts ? `${u.restarts} genstart af Unbound` : "", data.updating ? "henter lister…" : "", data.sync.follow ? "følger " + new URL(data.sync.follow).hostname : "",
-    data.sync.error ? "kan ikke hente fra hovedserveren: " + data.sync.error : "", ...data.sync.followers.map(f => f.age < 120 ? `${f.ip} følger med` : `${f.ip} har ikke hentet i ${Math.round(f.age / 60)} min`),
-    data.names_error ? "kan ikke hente navne fra OPNsense: " + data.names_error : ""].filter(Boolean).join(" · ");
-  $("pause").textContent = data.paused ? "Slå til igen" : "Pause 5 min"; $("update").disabled = data.updating;
-  if (tab() !== "overblik") return;
-  const pct = data.total ? (data.blocked / data.total * 100).toLocaleString("da-DK", {maximumFractionDigits:1}) : "0";
-  $("tiles").replaceChildren(...[[num(data.total), "forespørgsler"], [num(data.blocked), `blokeret (${pct} %)`], [num(data.clients.length), "klienter"],
-    [data.ms == null ? "–" : Math.round(data.ms) + " ms", "svartid i snit"], [num(data.errors), "fejl"], [num(data.gravity), "domæner på lister"]].map(([v, t]) => el("div", {}, el("b", {textContent:v}), t)));
+  $("state").textContent = [data.paused ? t("Blocking is paused for {0} min", Math.ceil(data.paused / 60)) : t("Blocking is on"),
+    u.running ? t("Unbound is running") : t("Unbound is NOT running"), u.restarts ? t("Unbound restarts: {0}", u.restarts) : "", data.updating ? t("downloading lists…") : "", data.sync.follow ? t("follows {0}", new URL(data.sync.follow).hostname) : "",
+    data.sync.error ? t("cannot sync from the main server: {0}", server(data.sync.error)) : "", ...data.sync.followers.map(f => f.age < 120 ? t("{0} is in sync", f.ip) : t("{0} has not synced for {1} min", f.ip, Math.round(f.age / 60))),
+    data.names_error ? t("cannot get names from OPNsense: {0}", server(data.names_error)) : ""].filter(Boolean).join(" · ");
+  $("pause").textContent = t(data.paused ? "Turn on again" : "Pause 5 min"); $("update").disabled = data.updating;
+  if (tab() !== "overview") return;
+  const pct = data.total ? (data.blocked / data.total * 100).toLocaleString(LOCALE, {maximumFractionDigits:1}) : "0";
+  $("tiles").replaceChildren(...[[num(data.total), t("queries")], [num(data.blocked), t("blocked ({0}%)", pct)], [num(data.clients.length), t("clients")],
+    [data.ms == null ? "–" : Math.round(data.ms) + " ms", t("average response time")], [num(data.errors), t("errors")], [num(data.gravity), t("domains on lists")]].map(([v, t]) => el("div", {}, el("b", {textContent:v}), t)));
   chart();
   const most = data.clients[0]?.total;
   fill("clients", data.clients.map(c => { const bar = el("div", {className:"bar"}); bar.style.width = c.total / most * 100 + "%";
     const more = c.ips.length - 1;
-    return row(el("td", {className:"name", title:c.ips.join("\n")}, c.name, el("small", {textContent:c.client + (more > 0 ? ` · ${more + 1} adresser` : "")}), bar),
-      el("td", {className:"n", textContent:num(c.total)}), el("td", {className:"n", textContent:num(c.blocked)})); }), "Ingen klienter endnu", 3);
+    return row(el("td", {className:"name", title:c.ips.join("\n")}, c.name, el("small", {textContent:c.client + (more > 0 ? " · " + t("{0} addresses", more + 1) : "")}), bar),
+      el("td", {className:"n", textContent:num(c.total)}), el("td", {className:"n", textContent:num(c.blocked)})); }), "No clients yet", 3);
   for (const [id, list, s] of [["top", data.top, "ok"], ["topblocked", data.top_blocked, "blocked"]])
-    fill(id, list.map(d => row(el("td", {className:"name", textContent:d.name}), el("td", {className:"n", textContent:num(d.total)}), el("td", {className:"n"}, ruleButton(d.name, s)))), "Intet endnu", 3);
+    fill(id, list.map(d => row(el("td", {className:"name", textContent:d.name}), el("td", {className:"n", textContent:num(d.total)}), el("td", {className:"n"}, ruleButton(d.name, s)))), "Nothing yet", 3);
 });
 
 let groups = [], devices = [], lists = [];
@@ -214,39 +390,39 @@ function chips(kind, id, item, changed) {
 async function loadGroups() {
   const all = await call("/api/groups");
   ({groups, devices, lists} = all);
-  $("copygroup").replaceChildren(...groups.map(g => el("option", {value:g, textContent:"Samme som " + g})), el("option", {value:"", textContent:"Tom, uden blokering"}));
+  $("copygroup").replaceChildren(...groups.map(g => el("option", {value:g, textContent:t("Same as {0}", g)})), el("option", {value:"", textContent:t("Empty, no blocking")}));
   showGroups(); showDevices(); showLists(); showRules();
 }
 function showGroups() {
   const count = (list, g) => num(list.filter(x => x.groups.includes(g)).length);
-  fill("groups", groups.map((g, i) => row(el("td", {className:"name"}, g, i ? "" : el("small", {textContent:"Gælder for alle nye enheder"}),
-    el("div", {className:"tools"}, el("button", {textContent:"Omdøb", ariaLabel:"Omdøb " + g, onclick: attempt(async () => {
-        const name = prompt(`Nyt navn til ${g}`, g); if (!name || name === g) return;
+  fill("groups", groups.map((g, i) => row(el("td", {className:"name"}, g, i ? "" : el("small", {textContent:t("Applies to all new devices")}),
+    el("div", {className:"tools"}, el("button", {textContent:t("Rename"), ariaLabel:t("Rename") + " " + g, onclick: attempt(async () => {
+        const name = prompt(t("New name for {0}", g), g); if (!name || name === g) return;
         await call("/api/group", {action:"rename", name:g, new:name}); await loadRules(); })}),
-      i ? el("button", {textContent:"Slet", ariaLabel:"Slet " + g, onclick: attempt(async () => {
+      i ? el("button", {textContent:t("Delete"), ariaLabel:t("Delete") + " " + g, onclick: attempt(async () => {
         const alone = devices.filter(d => d.own && d.groups.length === 1 && d.groups[0] === g).length;
-        if (!confirm(`Slet gruppen ${g}?` + (alone ? ` ${alone} ${alone === 1 ? "enhed flyttes" : "enheder flyttes"} til ${groups[0]}.` : ""))) return;
+        if (!confirm(t("Delete the group {0}?", g) + (alone ? " " + t("Devices that will move to {0}: {1}.", groups[0], alone) : ""))) return;
         await call("/api/group", {action:"remove", name:g}); await loadRules(); })}) : "")),
-    ...[devices, rules, lists].map(l => el("td", {className:"n", textContent:count(l, g)})))), "Ingen grupper", 4);
+    ...[devices, rules, lists].map(l => el("td", {className:"n", textContent:count(l, g)})))), "No groups", 4);
 }
 function showDevices() {
   const find = $("devicesearch").value.trim().toLowerCase();
   fill("devices", devices.filter(d => [d.name, d.id, ...d.ips, ...d.groups].some(t => t.toLowerCase().includes(find))).map(d => {
-    const none = el("small", {className:"warn", textContent:"Ingen blokering"}), update = () => none.hidden = d.groups.length > 0; update();
-    const about = [d.name === d.id ? "" : d.id, d.ips.length ? (d.ips.find(ip => ip.includes(".")) || "") : "ikke set endnu"].filter(Boolean).join(" · ");
+    const none = el("small", {className:"warn", textContent:t("No blocking")}), update = () => none.hidden = d.groups.length > 0; update();
+    const about = [d.name === d.id ? "" : d.id, d.ips.length ? (d.ips.find(ip => ip.includes(".")) || "") : t("not seen yet")].filter(Boolean).join(" · ");
     return row(el("td", {className:"name", title:d.ips.join("\n")}, d.name, el("small", {textContent:about})),
       el("td", {className:"groups"}, chips("client", d.id, d, () => { d.own = true; update(); }), none),
-      el("td", {className:"n"}, el("button", {textContent:"Omdøb", ariaLabel:"Omdøb " + d.name, onclick: attempt(async () => {
-        const name = prompt(`Navn til ${d.name}${d.label ? ". Slet teksten for at bruge navnet fra netværket igen" : ""}`, d.label || (d.name === d.id ? "" : d.name));
+      el("td", {className:"n"}, el("button", {textContent:t("Rename"), ariaLabel:t("Rename") + " " + d.name, onclick: attempt(async () => {
+        const name = prompt(t("Name for {0}", d.name) + (d.label ? ". " + t("Clear the text to use the name from the network again") : ""), d.label || (d.name === d.id ? "" : d.name));
         if (name === null || name.trim() === d.label || (!d.label && name.trim() === d.name)) return;
-        await call("/api/client/name", {id:d.id, name}); await loadGroups(); })}), " ", d.own && !d.ips.length ? el("button", {textContent:"Glem", ariaLabel:"Glem " + d.name, onclick: attempt(async () => {
-        if (!confirm(`Glem ${d.name}? Kommer enheden igen, får den gruppen ${groups[0]}.`)) return;
-        await call("/api/client/forget", {id:d.id}); await loadGroups(); })}) : "")); }), "Ingen enheder fundet", 3);
+        await call("/api/client/name", {id:d.id, name}); await loadGroups(); })}), " ", d.own && !d.ips.length ? el("button", {textContent:t("Forget"), ariaLabel:t("Forget") + " " + d.name, onclick: attempt(async () => {
+        if (!confirm(t("Forget {0}? If the device returns, it gets the group {1}.", d.name, groups[0]))) return;
+        await call("/api/client/forget", {id:d.id}); await loadGroups(); })}) : "")); }), "No devices found", 3);
 }
 function showLists() {
   fill("lists", lists.map(l => { const got = data?.lists.find(x => x.url === l.url && (x.type || l.type) === l.type);
-    return row(el("td", {className:"name"}, l.url, el("small", {textContent:(l.type === "allow" ? "Tilladt · " : "") + (l.enabled ? got?.status || "ikke hentet endnu" : "slået fra")})),
-      el("td", {className:"n", textContent:got ? num(got.domains) : "–"}), el("td", {className:"groups"}, chips("list", {url:l.url, type:l.type}, l))); }), "Ingen lister", 3);
+    return row(el("td", {className:"name"}, l.url, el("small", {textContent:(l.type === "allow" ? t("Allowed") + " · " : "") + (l.enabled ? server(got?.status || "") || t("not downloaded yet") : t("off"))})),
+      el("td", {className:"n", textContent:got ? num(got.domains) : "–"}), el("td", {className:"groups"}, chips("list", {url:l.url, type:l.type}, l))); }), "No lists", 3);
 }
 $("devicesearch").oninput = showDevices;
 $("addgroup").onsubmit = ev => { ev.preventDefault(); attempt(async () => {
@@ -257,37 +433,37 @@ async function loadRecords() { records = await call("/api/records"); showRecords
 function showRecords() {
   const find = $("recordsearch").value.trim().toLowerCase(), kind = $("recordkind").value;
   fill("records", records.filter(r => (!kind || (r.kind === "dhcp") === (kind === "dhcp")) && [...r.names, r.target].some(t => t.toLowerCase().includes(find))).map(r =>
-    row(el("td", {className:"name"}, r.names[0], r.names.length > 1 ? el("small", {textContent:"også " + r.names.slice(1).join(", ")}) : ""),
-      el("td", {className:"name"}, r.target, el("small", {textContent:{host:"Adresse", alias:"Alias", dhcp:"Fra OPNsense"}[r.kind]})),
-      el("td", {className:"n"}, r.kind === "dhcp" ? "" : el("button", {textContent:"Fjern", ariaLabel:`Fjern ${r.names[0]} til ${r.target}`, onclick: attempt(async () => {
-        if (!confirm(`Fjern ${r.names.join(", ")} → ${r.target}?`)) return;
-        recordNote((await call("/api/record/remove", {kind:r.kind, line:r.line})).note || `${r.names[0]} er fjernet`); await loadRecords(); })})))), "Ingen navne fundet", 3);
+    row(el("td", {className:"name"}, r.names[0], r.names.length > 1 ? el("small", {textContent:t("also {0}", r.names.slice(1).join(", "))}) : ""),
+      el("td", {className:"name"}, r.target, el("small", {textContent:t({host:"Address", alias:"Alias", dhcp:"From OPNsense"}[r.kind])})),
+      el("td", {className:"n"}, r.kind === "dhcp" ? "" : el("button", {textContent:t("Remove"), ariaLabel:`${t("Remove")} ${r.names[0]} → ${r.target}`, onclick: attempt(async () => {
+        if (!confirm(`${t("Remove")} ${r.names.join(", ")} → ${r.target}?`)) return;
+        recordNote((await call("/api/record/remove", {kind:r.kind, line:r.line})).note || "", t("{0} is removed", r.names[0])); await loadRecords(); })})))), "No names found", 3);
 }
-function recordNote(text) { $("recordnote").textContent = text; $("recordnote").hidden = false; }
+function recordNote(note, text) { $("recordnote").textContent = server(note) || text; $("recordnote").hidden = false; }
 $("recordsearch").oninput = $("recordkind").onchange = showRecords;
 $("addrecord").onsubmit = ev => { ev.preventDefault(); attempt(async () => {
   const name = $("recordname").value.trim(), target = $("recordtarget").value.trim(), r = await call("/api/record", {name, target});
-  recordNote(r.note || `${name} peger nu på ${target}`); $("recordname").value = $("recordtarget").value = ""; await loadRecords(); $("recordname").focus(); })(); };
+  recordNote(r.note || "", t("{0} now points to {1}", name, target)); $("recordname").value = $("recordtarget").value = ""; await loadRecords(); $("recordname").focus(); })(); };
 
 let rules = [];
 const SHOW = 100;
 async function saveRule(domain, action, tree) {
   const r = await call("/api/domain", {domain, action, tree});
-  $("note").textContent = r.note || `${domain} er nu ${action === "allow" ? "tilladt" : "blokeret"}`; $("note").hidden = false;
+  $("note").textContent = server(r.note || "") || t(action === "allow" ? "{0} is now allowed" : "{0} is now blocked", domain); $("note").hidden = false;
   await loadRules();
 }
 async function loadRules() { rules = (await call("/api/domains")).reverse(); await loadGroups(); }
 function showRules() {
   const find = $("rulesearch").value.trim().toLowerCase(), kind = $("rulekind").value;
   const hits = rules.filter(r => (!kind || r.action === kind) && (r.shown.toLowerCase().includes(find)));
-  fill("rules", hits.slice(0, SHOW).map(r => { const what = r.tree ? "Domæne og underdomæner" : r.kind === "regex" ? "Regex" : "Kun dette domæne";
+  fill("rules", hits.slice(0, SHOW).map(r => { const what = t(r.tree ? "Domain and subdomains" : r.kind === "regex" ? "Regex" : "Only this domain");
     return row(el("td", {className:"name"}, r.shown, el("small", {textContent:what})),
-      el("td", {}, r.action === "allow" ? "Tilladt" : "Blokeret", r.enabled === false ? el("small", {textContent:"Slået fra"}) : ""),
+      el("td", {}, t(r.action === "allow" ? "Allowed" : "Blocked"), r.enabled === false ? el("small", {textContent:t("Off")}) : ""),
       el("td", {className:"groups"}, chips("rule", {domain:r.domain, action:r.action, kind:r.kind}, r)),
-      el("td", {className:"n"}, el("button", {textContent:"Fjern", ariaLabel:"Fjern reglen for " + r.shown, onclick: attempt(async () => {
-        if (!confirm(`Fjern reglen for ${r.shown}?`)) return;
-        await call("/api/rule/remove", {domain:r.domain, action:r.action, kind:r.kind}); await loadRules(); })}))); }), "Ingen regler fundet", 4);
-  $("rulecount").textContent = hits.length > SHOW ? `Viser de nyeste ${SHOW} af ${num(hits.length)} regler. Søg for at finde resten.` : `${num(hits.length)} ${hits.length === 1 ? "regel" : "regler"}`;
+      el("td", {className:"n"}, el("button", {textContent:t("Remove"), ariaLabel:t("Remove the rule for {0}", r.shown), onclick: attempt(async () => {
+        if (!confirm(t("Remove the rule for {0}", r.shown) + "?")) return;
+        await call("/api/rule/remove", {domain:r.domain, action:r.action, kind:r.kind}); await loadRules(); })}))); }), "No rules found", 4);
+  $("rulecount").textContent = hits.length > SHOW ? t("Showing the newest {0} of {1} rules. Search to find the rest.", SHOW, num(hits.length)) : t("Rules: {0}", num(hits.length));
 }
 $("rulesearch").oninput = $("rulekind").onchange = showRules;
 $("add").onsubmit = ev => { ev.preventDefault(); attempt(async () => {
@@ -296,24 +472,24 @@ let latest = 0;
 const queries = attempt(async () => {
   const mine = ++latest, list = await call("/api/queries?" + new URLSearchParams({search:$("search").value, status:$("status").value}));
   if (mine !== latest) return;
-  const at = ts => new Date(ts * 1000).toLocaleTimeString("da-DK");
+  const at = ts => new Date(ts * 1000).toLocaleTimeString(LOCALE);
   fill("queries", list.map(q => row(el("td", {textContent:at(q.ts)}),
-    el("td", {className:"name"}, q.name || ".", el("small", {textContent:q.types.join(", ") + (q.count > 1 ? ` · ${num(q.count)} gange siden ${at(q.first)}` : "")})), el("td", {className:"name", title:q.ip, textContent:q.client}),
-    el("td", {}, STATUS[q.status], el("small", {textContent:q.reason || Math.round(q.ms) + " ms"})),
-    el("td", {}, !q.name || q.status === "local" || q.status === "error" ? "" : ruleButton(q.name, q.status)))), "Ingen forespørgsler fundet", 5);
+    el("td", {className:"name"}, q.name || ".", el("small", {textContent:q.types.join(", ") + (q.count > 1 ? " · " + t("{0} times since {1}", num(q.count), at(q.first)) : "")})), el("td", {className:"name", title:q.ip, textContent:q.client}),
+    el("td", {}, STATUS[q.status], el("small", {textContent:server(q.reason) || Math.round(q.ms) + " ms"})),
+    el("td", {}, !q.name || q.status === "local" || q.status === "error" ? "" : ruleButton(q.name, q.status)))), "No queries found", 5);
 });
 let typing;
 $("search").oninput = () => { clearTimeout(typing); typing = setTimeout(queries, 250); };
 $("status").onchange = $("again").onclick = queries; $("hours").onchange = refresh;
 $("pause").onclick = attempt(async () => { await call("/api/pause", {seconds:data?.paused ? 0 : 300}); await refresh(); });
 $("update").onclick = attempt(async () => { await call("/api/update", {}); setTimeout(refresh, 500); });
-const tabs = [...document.querySelectorAll("nav a")], tab = () => (tabs.find(a => a.hash === location.hash) || tabs[0]).hash.slice(1);
+const tabs = [...document.querySelectorAll("nav a")], tab = () => (tabs.find(a => a.hash === location.hash) || tabs[0]).hash.slice(2);
 function openTab() {
-  for (const a of tabs) { const on = a.hash.slice(1) === tab(); $("tab-" + a.hash.slice(1)).hidden = !on; on ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"); }
-  if (tab() === "foresporgsler") queries(); else if (tab() === "overblik") refresh(); else if (tab() === "navne") attempt(loadRecords)(); else attempt(async () => { data ??= await call("/api/summary"); await loadRules(); })();
+  for (const a of tabs) { const on = a.hash.slice(2) === tab(); $("tab-" + a.hash.slice(2)).hidden = !on; on ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"); }
+  if (tab() === "queries") queries(); else if (tab() === "overview") refresh(); else if (tab() === "names") attempt(loadRecords)(); else attempt(async () => { data ??= await call("/api/summary"); await loadRules(); })();
 }
 addEventListener("hashchange", openTab);
-addEventListener("resize", () => data && tab() === "overblik" && chart());
+addEventListener("resize", () => data && tab() === "overview" && chart());
 openTab(); refresh(); setInterval(() => { if (!document.hidden) refresh(); }, 15000);
 </script>
 </body>

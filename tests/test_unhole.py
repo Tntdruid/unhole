@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Tests af unhole mod en falsk Unbound. Kræver ikke netværk, Unbound eller root."""
+import ast
 import asyncio
 import base64
 import functools
 import http.server
 import json
 import os
+import re
 import shutil
 import socket
 import ssl
@@ -19,7 +21,8 @@ import unittest
 import urllib.error
 import urllib.request
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
 import unhole  # noqa: E402
 
 PC, TV = "f8:e4:3b:00:00:01", "04:b9:e3:00:00:02"
@@ -104,7 +107,7 @@ class Base(unittest.TestCase):
         """Byg en rigtig blokeringsfil ud fra (tekst, ekstra felter)."""
         self.cfg.data["lists"] = [dict(extra, url="http://x/%d" % i) for i, (_t, extra) in enumerate(lists)]
         texts = {"http://x/%d" % i: t for i, (t, _e) in enumerate(lists)}
-        real, unhole.download = unhole.download, lambda url, base: (texts[url], "hentet")
+        real, unhole.download = unhole.download, lambda url, base: (texts[url], "downloaded")
         try:
             self.assertTrue(unhole.build_gravity(self.cfg))
         finally:
@@ -168,10 +171,10 @@ class Lists(Base):
         g = self.gravity(("a.example\nfaelles.example", {}), ("||b.example^\nfaelles.example", {"groups": ["TV"]}))
         p = unhole.Policy(self.cfg, g)
         self.assertEqual(g.n, 3)
-        self.assertEqual(p.decide("a.example", 1), "liste")
+        self.assertEqual(p.decide("a.example", 1), "list")
         self.assertIsNone(p.decide("sub.a.example", 1), "hosts-lister gælder kun det præcise navn")
         self.assertIsNone(p.decide("a.example", 2))
-        self.assertEqual(p.decide("x.y.b.example", 2), "liste")
+        self.assertEqual(p.decide("x.y.b.example", 2), "list")
         self.assertIsNone(p.decide("notb.example", 2))
         self.assertTrue(p.decide("faelles.example", 1) and p.decide("faelles.example", 2))
         # Andre grupper virker med det samme, uden at filen bygges igen
@@ -193,7 +196,7 @@ class Lists(Base):
     def test_list_exceptions_and_allow_lists(self):
         g = self.gravity(("||a.example^\n@@||ok.a.example^\nb.example", {}), ("b.example", {"type": "allow"}))
         p = unhole.Policy(self.cfg, g)
-        self.assertEqual(p.decide("a.example", 1), "liste")
+        self.assertEqual(p.decide("a.example", 1), "list")
         self.assertEqual(p.decide("x.ok.a.example", 1), "")
         self.assertEqual(p.decide("b.example", 1), "")
 
@@ -223,10 +226,10 @@ class Lists(Base):
         self.addCleanup(web.server_close)
         self.addCleanup(web.shutdown)
         url, base = "http://127.0.0.1:%d/" % web.server_port, os.path.join(self.tmp.name, "l")
-        self.assertEqual(unhole.download(url, base), ("a.example\n", "hentet"))
-        self.assertEqual(unhole.download(url, base), ("a.example\n", "uændret"))
+        self.assertEqual(unhole.download(url, base), ("a.example\n", "downloaded"))
+        self.assertEqual(unhole.download(url, base), ("a.example\n", "unchanged"))
         state["code"] = 500
-        self.assertEqual(unhole.download(url, base), ("a.example\n", "HTTP 500, bruger den gamle"))
+        self.assertEqual(unhole.download(url, base), ("a.example\n", "HTTP 500, using the old one"))
         with open(base + ".json", "w") as f:
             f.write("{}")
         state.update(code=200, body=b"<html>vedligeholdelse</html>")
@@ -643,7 +646,7 @@ class KeaTests(Base):
         with open(kea.key_file, "w") as f:
             f.write("key=forkert\nsecret=x\n")
         kea.refresh()
-        self.assertIn("HTTP 401 - tjek API-nøglen", kea.error)
+        self.assertIn("HTTP 401 - check the API key", kea.error)
 
 
 class SyncTests(unittest.TestCase):
@@ -687,7 +690,7 @@ class SyncTests(unittest.TestCase):
     def test_second_server_gets_everything_and_survives(self):
         main, second = self.pair()
         self.assertTrue(second.sync.pull(second), second.sync.error)
-        self.assertEqual(second.policy.decide("ads.example", 1), "domæne")
+        self.assertEqual(second.policy.decide("ads.example", 1), "domain")
         self.assertEqual(sorted(second.policy.forward), ["nas.lan", "pc", "pc.lan"])
         self.assertEqual(second.policy.client_mask("10.0.0.9", TV), 2)
         self.assertEqual(second.cfg["follow"], main.url, "egne indstillinger røres ikke")
@@ -698,7 +701,7 @@ class SyncTests(unittest.TestCase):
         main.stop()
         self.assertFalse(second.sync.pull(second))
         self.assertTrue(second.sync.error)
-        self.assertEqual(second.policy.decide("ads.example", 1), "domæne")
+        self.assertEqual(second.policy.decide("ads.example", 1), "domain")
         again = unhole.Server(unhole.Config(second.cfg.dir), second.stats, None)
         self.assertIn("pc.lan", again.policy.forward, "huskes efter en genstart uden hovedserver")
 
@@ -707,8 +710,8 @@ class SyncTests(unittest.TestCase):
         second.sync.pull(second)
         self.assertEqual(self.post(second, "/api/domain", {"domain": "ny.example", "action": "deny"}), (200, {"ok": True}))
         for server in (main, second):
-            self.assertEqual(server.policy.decide("ny.example", 1), "domæne")
-        self.assertEqual(self.post(second, "/api/domain", {"domain": "<b>", "action": "deny"}), (400, {"error": "Ugyldigt domæne"}))
+            self.assertEqual(server.policy.decide("ny.example", 1), "domain")
+        self.assertEqual(self.post(second, "/api/domain", {"domain": "<b>", "action": "deny"}), (400, {"error": "Invalid domain"}))
         self.post(second, "/api/pause", {"seconds": 300})
         self.assertTrue(main.paused_until > time.time() and second.paused_until > time.time())
         self.post(main, "/api/pause", {"seconds": 0})
@@ -730,7 +733,7 @@ class SyncTests(unittest.TestCase):
         # En kopi får de samme regler og lister, også dem uden angivet gruppe
         self.assertEqual(post("/api/group", action="add", name=" Børn  2 ", copy="Default"), 200)
         self.assertEqual(names(), [["Default", "TV", "Børn 2"]] * 2)
-        self.assertEqual([main.policy.decide("ads.example", m) for m in (1, 2, 4)], ["domæne", None, "domæne"])
+        self.assertEqual([main.policy.decide("ads.example", m) for m in (1, 2, 4)], ["domain", None, "domain"])
         self.assertEqual(main.cfg["lists"][0]["groups"], ["Default", "Børn 2"])
         self.assertEqual((post("/api/group", action="add", name="tv"), post("/api/group", action="add", name=" "),
                           post("/api/group", action="add", name="x", copy="findes ikke")), (400, 400, 400))
@@ -743,7 +746,7 @@ class SyncTests(unittest.TestCase):
         # Regler og lister
         rule = {"domain": "ads.example", "action": "deny", "kind": "exact"}
         self.assertEqual(post("/api/member", kind="rule", id=rule, group="TV", on=True), 200)
-        self.assertEqual(second.policy.decide("ads.example", 2), "domæne")
+        self.assertEqual(second.policy.decide("ads.example", 2), "domain")
         self.assertEqual(post("/api/member", kind="rule", id=dict(rule, domain="nej.example"), group="TV", on=True), 400)
         self.assertEqual(post("/api/member", kind="list", id={"url": "http://l", "type": "block"}, group="Default", on=False), 200)
         self.assertEqual(second.cfg["lists"][0]["groups"], ["Børn 2"])
@@ -797,14 +800,14 @@ class SyncTests(unittest.TestCase):
         # Dit eget navn vinder over hele linjen fra DHCP, som så heller ikke vises
         self.assertEqual(add("pc.lan", "10.0.0.9"), 200)
         self.assertNotIn("dhcp", [kind for kind, _names, _target in rows()])
-        self.assertEqual(post("/api/record", name="pc.lan", target="10.0.0.10")[1]["note"], "pc.lan har nu flere adresser: 10.0.0.9, 10.0.0.10")
+        self.assertEqual(post("/api/record", name="pc.lan", target="10.0.0.10")[1]["note"], "pc.lan now has several addresses: 10.0.0.9, 10.0.0.10")
         for name, target in (("pc.lan", "10.0.0.9"), ("foto.lan", "10.0.0.4"), ("nas.lan", "printer.lan"), ("x.lan", "ukendt.lan"), ("x.lan", "x.lan"),
                              ("foto.lan", "f"), ("x.lan", "fe80::1%eth0"), ("x.lan", "0.0.0.0"), ("x.lan", "10.0.0.999"), ("<b>", "10.0.0.4"),
                              ("a b", "10.0.0.4"), ("", "10.0.0.4"), ("10.0.0.5", "10.0.0.4"), ("a,b", "pc.lan"), ("x.lan", "")):
             self.assertEqual(add(name, target), 400, (name, target))
         line = next(r["line"] for r in unhole.record_overview(second) if r["target"] == "10.0.0.3")
         self.assertEqual(post("/api/record/remove", kind="host", line=line), (200, {"ok": True}), "der er stadig en IPv6-adresse")
-        self.assertEqual(post("/api/record/remove", kind="host", line="fd00::3 printer.lan")[1].get("note"), "Disse aliaser virker ikke længere: foto.lan")
+        self.assertEqual(post("/api/record/remove", kind="host", line="fd00::3 printer.lan")[1].get("note"), "These aliases no longer work: foto.lan")
         self.assertEqual(post("/api/record/remove", kind="host", line=line)[0], 400, "findes ikke mere")
         self.assertEqual(post("/api/record/remove", kind="alias", line="foto.lan,printer.lan")[0], 200)
         self.assertEqual(main.cfg["cnames"], ["f,foto.lan"])
@@ -826,7 +829,7 @@ class SyncTests(unittest.TestCase):
         main, second = self.pair()
         second.sync.key = lambda: "forkert"
         self.assertFalse(second.sync.pull(second))
-        self.assertIn("forkert nøgle", second.sync.error)
+        self.assertIn("wrong key", second.sync.error)
         self.assertEqual(second.cfg["domains"], [])
         key, now, path = main.sync.key(), str(int(time.time())), "/api/pause"
         body = b'{"seconds": 300}'
@@ -849,11 +852,11 @@ class SyncTests(unittest.TestCase):
         second.sync.pull(second)
         main.cfg.data["domains"] = []
         self.assertFalse(second.sync.pull(second))
-        self.assertIn("tom", second.sync.error)
+        self.assertIn("empty", second.sync.error)
         self.assertEqual(len(second.cfg["domains"]), 1)
         main.cfg.data["follow"] = second.url
         self.assertFalse(second.sync.pull(second))
-        self.assertIn("følger selv", second.sync.error)
+        self.assertIn("follows another", second.sync.error)
 
     def test_lists_change_triggers_rebuild(self):
         main, second = self.pair()
@@ -890,8 +893,40 @@ class ImportTests(Base):
         self.assertEqual(cfg["lists"][0]["groups"], ["Default", "TV"])
         self.assertEqual(len(cfg["domains"]), 1)
         p = unhole.Policy(cfg, unhole.Gravity("findes-ikke"))
-        self.assertEqual(p.decide("a.dk", p.client_mask("10.0.0.9", TV)), "domæne")
+        self.assertEqual(p.decide("a.dk", p.client_mask("10.0.0.9", TV)), "domain")
         self.assertIsNone(p.decide("a.dk", p.client_mask("10.0.0.9", PC)))
+
+
+class Danish(unittest.TestCase):
+    """Websiden er skrevet på engelsk med en dansk ordbog. En glemt tekst ville stå på engelsk midt i det danske."""
+
+    def setUp(self):
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:
+            self.page = f.read()
+        block = lambda name, end: self.page.split("const %s = " % name)[1].split("\n" + end)[0]
+        self.words = json.loads(block("DA", "};") + "\n}")
+        self.server = [(re.compile(en), da) for en, da in json.loads(block("DA_SERVER", "].map") + "\n]")]
+
+    def test_every_text_on_the_page(self):
+        script = self.page.split("].map(([en, da])")[1]
+        used = set(re.findall(r'\bt\("([^"]+)"', script)) | set(re.findall(r'(?:\?|:) "([A-Z][a-z][^"]*)"(?=[^"]*\))', script))
+        html = self.page.split("<main>")[1].split("<script>")[0] if "<main>" in self.page else self.page.split("<header>")[1].split("<script>")[0]
+        used |= {x.strip() for x in re.findall(r">([^<>]*[A-Za-z][^<>]*)<", html)} | set(re.findall(r'(?:placeholder|aria-label)="([^"]+)"', html))
+        self.assertEqual(sorted(used - set(self.words) - {"unhole", "Status", "Pause 5 min", "Regex", "Alias"}), [])
+        for en, da in self.words.items():
+            self.assertEqual(sorted(re.findall(r"\{\d\}", en)), sorted(re.findall(r"\{\d\}", da)), en)
+
+    def test_every_error_from_the_server(self):
+        with open(os.path.join(ROOT, "unhole.py"), encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        change = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name in (
+            "change_rule", "change_group", "add_record", "remove_record", "name_client")]
+        self.assertGreaterEqual(len(change), 4)
+        texts = {n.value for f in change for n in ast.walk(f) if isinstance(n, ast.Constant) and isinstance(n.value, str)
+                 and n.value != ast.get_docstring(f, clean=False) and re.match(r"(%s |[A-Z][A-Za-z]* |unhole )[a-z]+", n.value)}
+        self.assertGreater(len(texts), 8)
+        missing = [x for x in texts if not any(en.fullmatch(x.replace("%s", "x") + ("x" if x.endswith(": ") else "")) for en, _ in self.server)]
+        self.assertEqual(missing, [])
 
 
 if __name__ == "__main__":

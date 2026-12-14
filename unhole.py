@@ -90,26 +90,26 @@ def read_name(buf, pos):
     labels, end, total = [], None, 0
     for _ in range(128):
         if pos >= len(buf):
-            raise DNSError("navn går ud over pakken")
+            raise DNSError("name runs past the packet")
         n = buf[pos]
         if n & 0xC0 == 0xC0:
             if pos + 1 >= len(buf):
-                raise DNSError("afkortet pointer")
+                raise DNSError("truncated pointer")
             if end is None:
                 end = pos + 2
             pos = (n & 0x3F) << 8 | buf[pos + 1]
             continue
         if n & 0xC0:
-            raise DNSError("ukendt label-type")
+            raise DNSError("unknown label type")
         pos += 1
         if n == 0:
             return ".".join(labels), pos if end is None else end
         total += n + 1
         if pos + n > len(buf) or total > 254:
-            raise DNSError("ugyldigt navn")
+            raise DNSError("invalid name")
         labels.append(buf[pos:pos + n].decode("latin-1").lower())
         pos += n
-    raise DNSError("for mange labels eller pointere i ring")
+    raise DNSError("too many labels or a pointer loop")
 
 
 def write_name(name):
@@ -117,7 +117,7 @@ def write_name(name):
     for label in name.split(".") if name else []:
         raw = label.encode("latin-1")
         if not 0 < len(raw) < 64:
-            raise DNSError("ugyldig label")
+            raise DNSError("invalid label")
         out += bytes([len(raw)]) + raw
     return out + b"\0"
 
@@ -127,13 +127,13 @@ Query = collections.namedtuple("Query", "id flags name qtype qclass qend edns")
 
 def parse_query(buf):
     if len(buf) < 12:
-        raise DNSError("for kort")
+        raise DNSError("too short")
     qid, flags, qd, _an, _ns, ar = struct.unpack_from("!6H", buf)
     if qd != 1:
-        raise DNSError("skal have netop ét spørgsmål")
+        raise DNSError("must have exactly one question")
     name, pos = read_name(buf, 12)
     if pos + 4 > len(buf):
-        raise DNSError("afkortet spørgsmål")
+        raise DNSError("truncated question")
     qtype, qclass = struct.unpack_from("!2H", buf, pos)
     pos += 4
     edns = ar > 0 and buf[pos:pos + 3] == b"\0\0\x29"
@@ -283,7 +283,7 @@ def key(kind, domain):
 def download(url, cache_base, timeout=60, limit=300 << 20):
     """Henter en liste. Ved fejl bruges den sidst hentede udgave. Returnerer (tekst, status)."""
     if not url.startswith(("http://", "https://")):
-        return None, "kun http og https er tilladt"
+        return None, "only http and https are allowed"
     body, meta = cache_base + ".txt", cache_base + ".json"
     old = None
     headers = {"User-Agent": "unhole"}
@@ -299,28 +299,28 @@ def download(url, cache_base, timeout=60, limit=300 << 20):
         with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as r:
             raw = r.read(limit + 1)
             if len(raw) > limit:
-                raise ValueError("listen er for stor")
+                raise ValueError("the list is too big")
             text = raw.decode("utf-8", "replace")
             # En tom side eller en fejlside må ikke slette en god liste
             if old and next(parse_list(text), None) is None and next(parse_list(old), None) is not None:
-                return old, "ny udgave var tom, bruger den gamle"
+                return old, "new version was empty, using the old one"
             tags = {"If-None-Match": r.headers.get("ETag"), "If-Modified-Since": r.headers.get("Last-Modified")}
         write_atomic(body, text.encode("utf-8"))
         write_atomic(meta, json.dumps({k: v for k, v in tags.items() if v}).encode())
-        return text, "hentet"
+        return text, "downloaded"
     except urllib.error.HTTPError as e:
         if e.code == 304 and old is not None:
-            return old, "uændret"
+            return old, "unchanged"
         error = "HTTP %d" % e.code
     except (OSError, ValueError) as e:
         error = str(e)
-    return old, error + (", bruger den gamle" if old is not None else "")
+    return old, error + (", using the old one" if old is not None else "")
 
 
 def lists_id(cfg):
     """Ændres, når der kommer andre lister, så blokeringsfilen skal bygges igen. Grupperne betyder intet her."""
     wanted = sorted({list_key(item) for item in cfg["lists"] if item.get("enabled", True)})
-    return hashlib.sha256(json.dumps(["pr. liste", wanted]).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(["per list", wanted]).encode()).hexdigest()
 
 
 def list_key(item):
@@ -354,7 +354,7 @@ def build_gravity(cfg):
         report.append({"url": url, "type": item.get("type", "block"), "domains": count, "status": status})
         log.info("%8d  %s  (%s)", count, url, status)
     if cfg["lists"] and not found:
-        log.error("Ingen domæner fundet - beholder den gamle blokeringsfil")
+        log.error("No domains found - keeping the old block file")
         return False
     keys = array.array("Q", sorted(found))
     masks = sorted(set(found.values()))
@@ -365,7 +365,7 @@ def build_gravity(cfg):
     head += b" " * (-(len(head) + 8) % 8)
     write_atomic(os.path.join(cfg.dir, "gravity.bin"),
                  b"UNHOLE01" + struct.pack("<Q", len(head) + 8)[:8] + head + b"\0" * 8 + keys.tobytes() + refs.tobytes())
-    log.info("%d domæner i blokeringsfilen", len(keys))
+    log.info("%d domains in the block file", len(keys))
     return True
 
 
@@ -386,7 +386,7 @@ class Gravity:
                     break
                 self.map.write(block)
         if self.map[:8] != b"UNHOLE01":
-            raise ValueError("ukendt format i %s" % path)
+            raise ValueError("unknown format in %s" % path)
         size = struct.unpack("<Q", self.map[8:16])[0]
         self.info = json.loads(self.map[16:16 + size - 8])
         self.n, self.masks = self.info["n"], self.info["masks"]
@@ -498,9 +498,9 @@ class Policy:
         for action in ("allow", "deny"):
             hit = None
             if self.exact[action].get(name, 0) & mask:
-                hit = "domæne"
+                hit = "domain"
             if hit is None and self.tree[action]:
-                hit = next(("regel: " + s for s in suffixes(name) if self.tree[action].get(s, 0) & mask), None)
+                hit = next(("rule: " + s for s in suffixes(name) if self.tree[action].get(s, 0) & mask), None)
             if hit is None:
                 hit = next(("regex: " + text for rx, text, m in self.regex[action] if m & mask and rx.search(name)), None)
             if hit is not None:
@@ -513,7 +513,7 @@ class Policy:
             if any(g.mask(ALLOW, p) & mask for p in parents):
                 return ""
             if g.mask(EXACT, name) & mask or any(g.mask(TREE, p) & mask for p in parents):
-                return "liste"
+                return "list"
         return None
 
     def local(self, q, neighbours):
@@ -591,7 +591,7 @@ class Kea:
                 return None     # nøglen må ikke følge med til en anden adresse
         options = self.cfg["opnsense"]
         if not options["url"].startswith("https://"):
-            raise ValueError("adressen skal begynde med https://")
+            raise ValueError("the address must start with https://")
         ca = options.get("ca_cert")
         context = ssl.create_default_context(cafile=os.path.join(self.cfg.dir, ca) if ca else None)
         opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=context), NoRedirect)
@@ -640,31 +640,31 @@ class Kea:
         try:
             hosts = self.fetch()
             if not hosts:
-                raise ValueError("ingen navne i svaret")
+                raise ValueError("no names in the answer")
         except urllib.error.HTTPError as e:
-            error = "HTTP %d%s" % (e.code, " - tjek API-nøglen og dens rettigheder" if e.code in (302, 401, 403) else "")
+            error = "HTTP %d%s" % (e.code, " - check the API key and its privileges" if e.code in (302, 401, 403) else "")
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
             error = "%s: %s" % (type(e).__name__, e)
         else:
             error = ""
         if error:
             if error != self.error:
-                log.warning("Kunne ikke hente navne fra OPNsense: %s", error)
+                log.warning("Could not get names from OPNsense: %s", error)
             self.error = error
             return False
         if self.error:
-            log.info("Forbindelsen til OPNsense virker igen")
+            log.info("The connection to OPNsense works again")
         self.error, self.last_ok = "", time.monotonic()
         changed = hosts != self.hosts
         if changed:
             self.hosts = hosts
             write_atomic(self.cache, "\n".join(hosts).encode("utf-8"))
-            log.info("%d navne hentet fra OPNsense", sum(not line.startswith("#") for line in hosts))
+            log.info("%d names downloaded from OPNsense", sum(not line.startswith("#") for line in hosts))
         # Linjer fra importen, som DHCP også kender, skal følge DHCP fremover og ikke stå fast
         with self.cfg.lock:
             keep = [line for line in self.cfg["hosts"] if line.lower() not in hosts]
             if len(keep) != len(self.cfg["hosts"]):
-                log.info("%d lokale navne følger nu DHCP", len(self.cfg["hosts"]) - len(keep))
+                log.info("%d local names now follow DHCP", len(self.cfg["hosts"]) - len(keep))
                 self.cfg.data["hosts"] = keep
                 self.cfg.save()
                 changed = True
@@ -673,21 +673,21 @@ class Kea:
 
 def setup_opnsense(cfg, url, domain):
     """Spørger efter API-nøglen, prøver den og gemmer den."""
-    key = getpass.getpass("API key (vises ikke): ").strip()
-    secret = getpass.getpass("API secret (vises ikke): ").strip()
+    key = getpass.getpass("API key (hidden): ").strip()
+    secret = getpass.getpass("API secret (hidden): ").strip()
     old = dict(cfg["opnsense"])
     cfg.data["opnsense"] = dict(old, url=url.rstrip("/"), domain=domain)
     kea = Kea(cfg)
     kea.credentials = lambda: (key, secret)
     kea.refresh()
     if kea.error:
-        raise SystemExit("Det virkede ikke, og intet er gemt: " + kea.error)
+        raise SystemExit("It did not work, and nothing was saved: " + kea.error)
     cfg.save()
     if os.path.exists(kea.key_file):
         os.remove(kea.key_file)
     with os.fdopen(os.open(kea.key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
         f.write("key=%s\nsecret=%s\n" % (key, secret))
-    print("Det virker: %d navne. Genstart unhole for at tage det i brug." % len(kea.hosts))
+    print("It works: %d names. Restart unhole to start using it." % len(kea.hosts))
 
 
 # --- Flere servere ----------------------------------------------------------
@@ -743,7 +743,7 @@ class Sync:
         with reply:
             raw, status, signed = reply.read(50 << 20), reply.status, reply.headers.get("X-Unhole-Signature", "")
         if not hmac.compare_digest(signed, signature(key, nonce, status, raw)):
-            raise ValueError("forkert nøgle, eller urene på de to servere er uenige")
+            raise ValueError("wrong key, or the clocks of the two servers disagree")
         answer = json.loads(raw)
         if status != 200:
             raise ValueError(answer.get("error", "HTTP %d" % status))
@@ -777,9 +777,9 @@ class Sync:
         """Sig nej til noget, der ville ødelægge denne server."""
         config = new["config"]
         if set(config) != set(SYNC_FIELDS) or not config["groups"]:
-            raise ValueError("ukendt svar - kør samme version på begge servere")
+            raise ValueError("unknown answer - run the same version on both servers")
         if (self.cfg["domains"] and not config["domains"]) or (self.cfg["lists"] and not config["lists"]):
-            raise ValueError("hovedserveren er tom - beholder de gamle regler")
+            raise ValueError("the main server is empty - keeping the old rules")
         Policy(config, Gravity(""), new["dhcp"])
 
     def pull(self, server):
@@ -790,11 +790,11 @@ class Sync:
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
             error = str(getattr(e, "reason", "") or e) or type(e).__name__
             if error != self.error:
-                log.warning("Kunne ikke hente fra %s: %s", self.url, error)
+                log.warning("Could not sync from %s: %s", self.url, error)
             self.error = error
             return False
         if self.error:
-            log.info("Forbindelsen til %s virker igen", self.url)
+            log.info("The connection to %s works again", self.url)
         self.error, self.last_ok = "", time.time()
         server.paused_until = time.time() + new["paused"] if new["paused"] > 0 else 0.0
         with self.cfg.lock:
@@ -806,7 +806,7 @@ class Sync:
                 server.kea.hosts, changed = new["dhcp"], True
                 write_atomic(server.kea.cache, "\n".join(new["dhcp"]).encode("utf-8"))
         if changed:
-            log.info("Nye regler eller navne hentet fra %s", self.url)
+            log.info("New rules or names synced from %s", self.url)
             server.reload()
         return True
 
@@ -820,8 +820,8 @@ def setup_follow(cfg, url):
     """Spørger efter hovedserverens nøgle, prøver den og gemmer den."""
     url = url.rstrip("/")
     if not url.startswith(("http://", "https://")):
-        raise SystemExit("Adressen skal begynde med http://")
-    key = getpass.getpass("Nøgle fra data/sync.key på hovedserveren (vises ikke): ").strip()
+        raise SystemExit("The address must start with http://")
+    key = getpass.getpass("Key from data/sync.key on the main server (hidden): ").strip()
     cfg.data["follow"] = url
     sync = Sync(cfg)
     sync.key = lambda: key
@@ -829,13 +829,13 @@ def setup_follow(cfg, url):
         new = sync.call("/api/sync")
         Policy(new["config"], Gravity(""), new["dhcp"])
     except (OSError, ValueError, KeyError) as e:
-        raise SystemExit("Det virkede ikke, og intet er gemt: %s" % e)
+        raise SystemExit("It did not work, and nothing was saved: %s" % e)
     if os.path.exists(sync.key_file):
         os.remove(sync.key_file)
     load_secret(sync.key_file, key)
     cfg.data.update(new["config"])
     cfg.save()
-    print("Det virker: %d lister og %d regler. Start unhole for at tage det i brug."
+    print("It works: %d lists and %d rules. Start unhole to start using it."
           % (len(new["config"]["lists"]), len(new["config"]["domains"])))
 
 
@@ -1013,7 +1013,7 @@ class Stats:
                         db.execute("DELETE FROM queries WHERE ts < ?", (cleaned - self.days * 86400,))
                         db.execute("DELETE FROM seen WHERE ts < ?", (cleaned - self.days * 86400,))
             except sqlite3.Error as e:
-                log.error("Statistik: %s", e)
+                log.error("Statistics: %s", e)
         self.flush(db)
         db.close()
 
@@ -1131,7 +1131,7 @@ class Upstream(asyncio.DatagramProtocol):
             if qid not in self.pending:
                 break
         else:
-            raise ConnectionError("for mange samtidige forespørgsler")
+            raise ConnectionError("too many queries at once")
         future = asyncio.get_running_loop().create_future()
         self.pending[qid] = (future, bytes(buf[12:q.qend]).lower())
         try:
@@ -1182,11 +1182,11 @@ class Unbound:
             try:
                 self.proc = await asyncio.create_subprocess_exec("unbound", "-d", "-p", "-c", self.conf)
                 self.since = time.time()
-                log.info("Unbound startet (pid %d)", self.proc.pid)
+                log.info("Unbound started (pid %d)", self.proc.pid)
                 code = await self.proc.wait()
-                log.error("Unbound stoppede med kode %s", code)
+                log.error("Unbound stopped with code %s", code)
             except OSError as e:
-                log.error("Kunne ikke starte Unbound: %s", e)
+                log.error("Could not start Unbound: %s", e)
             self.proc = None
             self.restarts += 1
             # Med det samme første gang, men længere pauser, hvis den bliver ved med at stoppe
@@ -1259,7 +1259,7 @@ class UDPSocket:
                     out.append((level, kind, struct.pack("=I4s4s", 0, info[4:8], b"\0" * 4)))
             self.sock.sendmsg([data], out, 0, addr)
         except OSError as e:
-            log.debug("Kunne ikke svare %s: %s", addr[0], e)
+            log.debug("Could not answer %s: %s", addr[0], e)
 
     def close(self):
         self.loop.remove_reader(self.sock.fileno())
@@ -1288,7 +1288,7 @@ class Server:
             self.policy = Policy(self.cfg, self.gravity, self.kea.hosts)
             self.allow_from = [ipaddress.ip_network(n, strict=False) for n in self.cfg["allow_from"]]
         for bad in self.policy.bad:
-            log.warning("Ugyldig regex sprunget over: %s", bad)
+            log.warning("Skipped invalid regex: %s", bad)
 
     def name_of(self, client, ips):
         """Dit eget navn til enheden, ellers det fra netværket."""
@@ -1342,7 +1342,7 @@ class Server:
                 try:
                     reply = await self.upstream.ask(buf, q, tcp)
                 except (asyncio.TimeoutError, OSError) as e:
-                    status, reason = "error", "intet svar fra Unbound" if not str(e) else str(e)
+                    status, reason = "error", "no answer from Unbound" if not str(e) else str(e)
                     reply = make_reply(buf, q, SERVFAIL)
                 else:
                     if reply[3] & 15 == SERVFAIL:
@@ -1372,7 +1372,7 @@ class Server:
                 if reply:
                     send(reply)
             except Exception:
-                log.exception("Fejl i forespørgsel")
+                log.exception("Error in a query")
         task = self.loop.create_task(work())
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
@@ -1409,7 +1409,7 @@ class Server:
             except OSError as e:
                 if family == socket.AF_INET:
                     raise
-                log.warning("IPv6 er ikke tilgængelig: %s", e)
+                log.warning("IPv6 is not available: %s", e)
 
     async def update(self):
         """Byg blokeringsfilen i en egen proces og skift den ind."""
@@ -1466,14 +1466,14 @@ def load_secret(path, value=None):
     with open(path, encoding="utf-8") as f:
         secret = f.read().strip()
     if not secret:
-        raise SystemExit("%s er tom - slet filen, så laves en ny" % path)
+        raise SystemExit("%s is empty - delete the file, and a new one will be made" % path)
     return secret
 
 
 def load_password(cfg):
     path = os.path.join(cfg.dir, "password")
     if not os.environ.get("UNHOLE_PASSWORD"):
-        log.info("Adgangskoden til websiden ligger i %s", path)
+        log.info("The password for the web page is in %s", path)
     return os.environ.get("UNHOLE_PASSWORD") or load_secret(path, secrets.token_urlsafe(12))
 
 
@@ -1542,9 +1542,9 @@ def change_group(server, action, name, new="", copy=""):
         if action in ("add", "rename"):
             wanted = " ".join((name if action == "add" else new).split())
             if not 0 < len(wanted) <= 40 or not wanted.isprintable():
-                raise ValueError("Navnet skal være på 1-40 tegn")
+                raise ValueError("The name must be 1-40 characters")
             if wanted.lower() in [g.lower() for g in names if action == "add" or g != name]:
-                raise ValueError("Der er allerede en gruppe, der hedder %s" % wanted)
+                raise ValueError("There is already a group called %s" % wanted)
         if (copy if action == "add" else name) not in [*names, ""]:
             return False
         items = [*cfg["lists"], *cfg["domains"]]
@@ -1562,7 +1562,7 @@ def change_group(server, action, name, new="", copy=""):
             names[names.index(name)] = wanted
         elif action == "remove":
             if name == names[0]:
-                raise ValueError("%s gælder for alle nye enheder og kan ikke slettes" % name)
+                raise ValueError("%s applies to all new devices and cannot be deleted" % name)
             for item in items:
                 if item.get("groups"):
                     item["groups"] = [g for g in item["groups"] if g != name]
@@ -1626,7 +1626,7 @@ def name_client(server, who, name):
     """Dit eget navn til en enhed på websiden. Et tomt navn fjerner det igen."""
     who, name = client_key(who), " ".join(name.split())
     if len(name) > 60 or not name.isprintable():
-        raise ValueError("Navnet må højst være på 60 tegn")
+        raise ValueError("The name can be at most 60 characters")
     with server.cfg.lock:
         same = {who, *(server.stats.devices().get(who, []) if MAC_RE.match(who) else [])}
         names = {k: v for k, v in server.cfg["names"].items() if client_key(k) not in same}
@@ -1643,7 +1643,7 @@ HOST_RE = re.compile(r"(?=.{1,253}$)(?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\.
 def local_name(name):
     name = name.strip().lower().rstrip(".")
     if not HOST_RE.match(name):
-        raise ValueError("Ugyldigt navn: %s" % (name or "(tomt)"))
+        raise ValueError("Invalid name: %s" % (name or "(empty)"))
     return name
 
 
@@ -1677,32 +1677,32 @@ def add_record(server, name, target):
     except ValueError:
         ip = None
     if ip is not None and (getattr(ip, "scope_id", None) or ip.is_unspecified or ip.is_multicast):
-        raise ValueError("Adressen kan ikke bruges: %s" % target)
+        raise ValueError("This address cannot be used: %s" % target)
     with cfg.lock:
         policy = server.policy
         own = {h.lower().rstrip(".") for line in cfg["hosts"] for h in line.split()[1:]}
         if name in policy.alias:
-            raise ValueError("%s er allerede et alias for %s. Fjern det først" % (name, policy.alias[name]))
+            raise ValueError("%s is already an alias for %s. Remove it first" % (name, policy.alias[name]))
         if ip is not None:
             # DHCP's adresser viger for dine egne, så kun dine egne kan være der i forvejen
             same = [a for a in policy.forward.get(name, []) if name in own and a.version == ip.version]
             if ip in same:
-                raise ValueError("%s peger allerede på %s" % (name, ip))
+                raise ValueError("%s already points to %s" % (name, ip))
             cfg["hosts"].append("%s %s" % (ip, name))
             save_config(server)
             if same:
-                return {"note": "%s har nu flere adresser: %s" % (name, ", ".join(map(str, [*same, ip])))}
+                return {"note": "%s now has several addresses: %s" % (name, ", ".join(map(str, [*same, ip])))}
             return True
         target = local_name(target)
         if name in own:
-            raise ValueError("%s har allerede en adresse. Fjern den først" % name)
+            raise ValueError("%s already has an address. Remove it first" % name)
         end = target
         for _ in range(8):
             if end == name:
-                raise ValueError("Et alias kan ikke pege på sig selv")
+                raise ValueError("An alias cannot point to itself")
             end = policy.alias.get(end, end)
         if end not in policy.forward:
-            raise ValueError("unhole kender ikke %s. Et alias skal pege på et navn, der står på listen" % target)
+            raise ValueError("unhole does not know %s. An alias must point to a name on the list" % target)
         cfg["cnames"].append("%s,%s" % (name, target))
         save_config(server)
     return True
@@ -1719,7 +1719,7 @@ def remove_record(server, kind, line):
         save_config(server)
         # Aliaser, der nu peger ud i ingenting, bliver spurgt ude i byen som alle andre navne
         gone = sorted(a for a, t in server.policy.alias.items() if t in before.forward and t not in server.policy.forward)
-    return {"note": "Disse aliaser virker ikke længere: " + ", ".join(gone)} if gone else True
+    return {"note": "These aliases no longer work: " + ", ".join(gone)} if gone else True
 
 
 def set_rules(server, rules):
@@ -1731,14 +1731,14 @@ def change_rule(server, domain, action, tree):
     """Tillad eller blokér et domæne. En tidligere regel for præcis det samme erstattes."""
     domain = domain.strip().lower().rstrip(".")
     if action not in ("allow", "deny") or not DOMAIN_RE.match(domain):
-        raise ValueError("Ugyldigt domæne")
+        raise ValueError("Invalid domain")
     rule = {"domain": domain, "action": action, "groups": list(server.cfg["groups"])}
     if tree:
         rule.update(domain=r"(\.|^)%s$" % domain.replace(".", r"\."), kind="regex")
     with server.cfg.lock:
         set_rules(server, [d for d in server.cfg["domains"] if rule_name(d) != (domain, tree)] + [rule])
         if action == "deny" and server.policy.decide(domain, 1) == "":
-            return {"note": "Reglen er gemt, men en anden regel tillader %s, og tilladt vinder altid" % domain}
+            return {"note": "The rule is saved, but another rule allows %s, and allowed always wins" % domain}
     return True
 
 
@@ -1788,15 +1788,15 @@ def make_web(server, password):
                 return True
             if given:
                 time.sleep(1)
-            self.send(401, {"error": "Log ind"}, extra=[("WWW-Authenticate", 'Basic realm="unhole"')])
+            self.send(401, {"error": "Log in"}, extra=[("WWW-Authenticate", 'Basic realm="unhole"')])
             return False
 
         def do_GET(self):
             if self.path == "/api/sync":
                 if not self.from_server():
-                    self.send(401, {"error": "Ugyldig signatur"})
+                    self.send(401, {"error": "Invalid signature"})
                 elif server.sync.url:
-                    self.send(409, {"error": "den følger selv en anden server"})
+                    self.send(409, {"error": "it follows another server itself"})
                 else:
                     self.send(200, server.sync.export(server))
                 return
@@ -1829,7 +1829,7 @@ def make_web(server, password):
                                      groups=groups_of(d.get("groups"), server.cfg["groups"]))
                                 for d in server.cfg["domains"]])
             else:
-                self.send(404, {"error": "Findes ikke"})
+                self.send(404, {"error": "Not found"})
 
         def do_POST(self):
             try:
@@ -1837,38 +1837,38 @@ def make_web(server, password):
             except ValueError:
                 size = -1
             if not 0 <= size < 10000:
-                self.send(413, {"error": "For stor"})
+                self.send(413, {"error": "Too large"})
                 return
             raw = self.rfile.read(size)
             if self.headers.get("X-Unhole-Sync"):
                 if not self.from_server(raw):
-                    self.send(401, {"error": "Ugyldig signatur"})
+                    self.send(401, {"error": "Invalid signature"})
                     return
             else:
                 if not self.allowed():
                     return
                 # Headeren kan ikke sættes af fremmede sider uden CORS, så de kan ikke sende kommandoer i dit navn
                 if self.headers.get("X-Unhole") != "1":
-                    self.send(403, {"error": "Mangler X-Unhole"})
+                    self.send(403, {"error": "X-Unhole is missing"})
                     return
             try:
                 body = json.loads(raw or b"{}")
                 result = self.forward(body) if server.sync.url else self.run_command(body)
             except OSError as e:
-                self.send(502, {"error": "Hovedserveren svarer ikke: %s" % getattr(e, "reason", e)})
+                self.send(502, {"error": "The main server does not answer: %s" % getattr(e, "reason", e)})
                 return
             except (ValueError, KeyError, TypeError, AttributeError) as e:
                 self.send(400, {"error": str(e)})
                 return
             if not result:
-                self.send(404, {"error": "Findes ikke"})
+                self.send(404, {"error": "Not found"})
             else:
                 self.send(200, {"ok": True, **(result if isinstance(result, dict) else {})})
 
         def forward(self, body):
             """Ændringer hører til på hovedserveren. Send dem derhen, og hent resultatet med det samme."""
             if self.nonce:
-                raise ValueError("denne server følger selv en anden")
+                raise ValueError("this server follows another one itself")
             if self.path == "/api/update":
                 return self.run_command(body)
             try:
@@ -1946,15 +1946,15 @@ def import_pihole(cfg, base, password=None):
         if password:
             call("auth", "DELETE")
     if 0 not in names:
-        raise SystemExit("Gruppen Default er slået fra i Pi-hole - slå den til og prøv igen")
+        raise SystemExit("The Default group is disabled in Pi-hole - enable it and try again")
     with cfg.lock:
         cfg.data.update(groups=[g["name"] for g in groups], lists=lists, domains=domains, clients=clients,
                         hosts=dns["hosts"], cnames=dns["cnameRecords"])
         cfg.save()
-    log.info("Importeret: %d lister, %d regler, %d klienter, %d lokale navne, %d aliaser",
+    log.info("Imported: %d lists, %d rules, %d clients, %d local names, %d aliases",
              len(lists), len(domains), len(clients), len(dns["hosts"]), len(dns["cnameRecords"]))
     for s in skipped:
-        log.warning("Understøttes ikke, sprunget over: %s", s)
+        log.warning("Not supported, skipped: %s", s)
 
 
 # --- Opstart ----------------------------------------------------------------
@@ -1968,7 +1968,7 @@ async def serve(cfg, conf):
     web = ThreadingHTTPServer(("", cfg["web_port"]), make_web(server, load_password(cfg)))
     web.daemon_threads = True
     threading.Thread(target=web.serve_forever, daemon=True).start()
-    log.info("DNS på port %d, webside på port %d, %d domæner på listerne",
+    log.info("DNS on port %d, web page on port %d, %d domains on the lists",
              cfg["dns_port"], cfg["web_port"], server.gravity.n)
     stop = asyncio.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -1989,12 +1989,12 @@ async def serve(cfg, conf):
 
 
 def main():
-    p = argparse.ArgumentParser(description="DNS-blokering oven på Unbound")
+    p = argparse.ArgumentParser(description="DNS blocking on top of Unbound")
     p.add_argument("--data", default=os.environ.get("UNHOLE_DATA", os.path.join(HERE, "data")))
     p.add_argument("--unbound-conf", default=os.path.join(HERE, "unbound.conf"))
-    p.add_argument("--import-pihole", metavar="URL", help="adgangskode, hvis der er en, i PIHOLE_PASSWORD")
-    p.add_argument("--setup-opnsense", nargs=2, metavar=("URL", "DOMÆNE"), help="spørger efter API-nøglen")
-    p.add_argument("--follow", metavar="URL", help="spørger efter nøglen i data/sync.key på den server, der skal følges")
+    p.add_argument("--import-pihole", metavar="URL", help="password, if there is one, in PIHOLE_PASSWORD")
+    p.add_argument("--setup-opnsense", nargs=2, metavar=("URL", "DOMAIN"), help="asks for the API key")
+    p.add_argument("--follow", metavar="URL", help="asks for the key in data/sync.key on the server to follow")
     p.add_argument("--update", action="store_true")
     args = p.parse_args()
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")

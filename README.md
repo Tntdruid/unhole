@@ -1,23 +1,29 @@
+<p align="center"><img src="logo.svg" width="96" alt=""></p>
+
 # unhole
 
-En lille DNS-blokering oven på Unbound. Samme idé som Pi-hole, men i én Python-fil uden afhængigheder.
+**English** · [Dansk](README.da.md)
+
+Small DNS blocker on top of Unbound. The same idea as Pi-hole, but in a single Python file with no dependencies.
 
 ```
-enheder ──► unhole (port 53) ──► Unbound (127.0.0.1:5335) ──► rodserverne
-            lister, regler, grupper, statistik
+devices ──► unhole (port 53) ──► Unbound (127.0.0.1:5335) ──► root servers
+            lists, rules, groups, statistics
 ```
 
-- **Én enhed er én klient.** Adresser med samme MAC-adresse samles, så skiftende IPv6-adresser ikke fylder listen.
-- **Unbound er indbygget.** unhole starter Unbound, genstarter den, hvis den stopper, og prøver igen, hvis den
-  ikke er klar. Der bruges en ny TCP-forbindelse hver gang, så en lukket forbindelse ikke giver fejl.
-- **Lidt hukommelse.** 2 mio. domæner fylder 19 MB.
-- **Svarer kun eget netværk:** private adresser, enheder på samme net og det, der står i `allow_from`.
+- **One device is one client.** Addresses with the same MAC address are grouped, so changing IPv6 addresses do not fill
+  up the client list.
+- **Unbound is built in.** unhole starts Unbound, restarts it if it stops, and tries again if it is not ready yet.
+- **Uses little memory.** 2 million domains take up 19 MB.
+- **Two servers in sync.** The network still has DNS when one of them is down.
+- **Only answers your own network:** private addresses, devices on the same network, and what you add to `allow_from`.
+- **Web page in English and Danish.** It follows the language of your browser.
 
-## Prøv den ved siden af Pi-hole
+## Try it next to Pi-hole
 
-Brug en ny maskine eller LXC/VM med Docker på samme netværk som enhederne. Port 53, 5335 og 8080 skal være ledige.
+Use a separate machine, or an LXC/VM, with Docker on the same network as your devices. Ports 53, 5335 and 8080 must be free.
 
-På Debian og Ubuntu optager `systemd-resolved` ofte port 53. Sådan frigøres den:
+On Debian and Ubuntu, `systemd-resolved` often uses port 53. This frees it:
 
 ```bash
 sudo mkdir -p /etc/systemd/resolved.conf.d
@@ -26,93 +32,118 @@ sudo ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf
 sudo systemctl restart systemd-resolved
 ```
 
-Start derefter unhole:
+Get unhole:
+
+```bash
+git clone https://github.com/Tntdruid/unhole
+cd unhole
+```
+
+Set your time zone in `docker-compose.yml`, and start unhole:
 
 ```bash
 docker compose build
-docker compose run --rm unhole --import-pihole http://10.10.1.1
+docker compose run --rm unhole --import-pihole http://<pi-hole>   # optional, Pi-hole v6
 docker compose up -d
 docker compose logs -f
 ```
 
-Importen læser kun fra Pi-hole. Den **erstatter** lister, regler, grupper, klienter og lokale navne i unhole, også det,
-du selv har ændret. Har Pi-hole en adgangskode, så tilføj `-e PIHOLE_PASSWORD=...` efter `--rm`.
-Genstart med `docker compose restart` efter en import.
+The import only reads from Pi-hole. It **replaces** lists, rules, groups, clients and local names in unhole, including
+your own changes. If Pi-hole has a password, add `-e PIHOLE_PASSWORD=...` after `--rm`. After an import, restart with
+`docker compose restart`.
 
-Første gang hentes listerne af sig selv. Indtil da virker DNS, men kun dine egne regler blokerer.
+The lists are downloaded automatically the first time. Until then DNS works, but only your own rules block.
 
-Websiden ligger på `http://<maskinen>:8080`. Brugernavnet er ligegyldigt, og adgangskoden ligger i `data/password`.
-Siden bruger almindelig HTTP, så genbrug ikke en adgangskode fra andre steder.
+The web page is at `http://<machine>:8080`. Any user name works, and the password is in `data/password`. The page uses
+plain HTTP, so do not reuse a password from somewhere else.
 
-Test fra en pc, før du ændrer noget i OPNsense:
-
-```powershell
-nslookup doubleclick.net <unholes IP>
-```
-
-## Lokale navne fra OPNsense
-
-unhole kan hente navne fra Kea DHCP på OPNsense hvert 5. minut, både reservationer og leases. Lav en API-nøgle i OPNsense
-under **System → Access → Users** til en bruger, der kun har adgang til Kea DHCP, og kør:
+Test it from a computer before you change the DNS server on your network:
 
 ```bash
-docker compose run --rm unhole --setup-opnsense https://firewall.eksempel.dk eksempel.dk
+nslookup doubleclick.net <IP of unhole>
+```
+
+## Local names
+
+Add names for your own network on the **Names** page. A name points to an IP address or to another name.
+
+unhole can also get names from Kea DHCP on OPNsense every 5 minutes, both reservations and leases. Create an API key in
+OPNsense under **System → Access → Users** for a user that only has access to Kea DHCP, and run:
+
+```bash
+docker compose run --rm unhole --setup-opnsense https://firewall.example.com example.com
 docker compose restart
 ```
 
-Nøglen bliver prøvet først og gemmes i `data/opnsense.key`, som kun root kan læse. Certifikatet skal være gyldigt. Har
-OPNsense et selvsigneret, så læg det i `data/` og skriv filnavnet i `ca_cert` under `opnsense` i `data/config.json`.
+The key is tested first and then saved in `data/opnsense.key`, which only root can read. The certificate must be valid. If
+OPNsense uses a self-signed one, put it in `data/` and write its file name in `ca_cert` under `opnsense` in
+`data/config.json`.
 
-Dine egne navne på siden **Navne** (`hosts` i indstillingerne) vinder over navne fra DHCP. Svarer OPNsense ikke, bruges de sidst hentede navne.
+Your own names win over names from DHCP. If OPNsense does not answer, the last known names are used.
 
-## Grupper
+## Catch devices that bypass unhole
 
-En enhed følger de regler og lister, der har mindst én gruppe til fælles med den. Nye enheder får den første gruppe. En
-enhed uden grupper bliver slet ikke blokeret. Opret, omdøb og slet grupper under fanen **Grupper**, og klik på en gruppe
-ud for en enhed, regel eller liste for at slå den til eller fra. Det virker med det samme.
+Some devices always ask `8.8.8.8` or another DNS server. If you have an OPNsense firewall, the plugin
+[os-unhole](https://github.com/Tntdruid/os-unhole) sends their queries to unhole too. It removes its own rules if unhole
+stops answering.
 
-## To servere
+## Groups
 
-Med to servere har netværket stadig DNS, når den ene er nede. Nummer to henter regler, lister, grupper, klienter, lokale
-navne og pause fra den første (hovedserveren) hvert 10. sekund. Ret bare på den af websiderne, du har åben: nummer to
-sender ændringen videre til hovedserveren. Er hovedserveren nede, kører nummer to videre med det, den sidst hentede.
+A device follows the rules and lists that share at least one group with it. New devices get the first group. A device with
+no groups is not blocked at all. Create, rename and delete groups on the **Groups** page, and click a group next to a
+device, rule or list to turn it on or off. It takes effect immediately. You can rename devices there too.
 
-Vis nøglen på hovedserveren med `cat data/sync.key`, og kør så på nummer to, før den startes:
+## Two servers
+
+The second server gets rules, lists, groups, clients, names and pause from the first one (the main server) every 10
+seconds. Make changes on either web page: the second server passes them on to the main server. If the main server is
+down, the second one carries on with what it last received.
+
+Show the key on the main server with `cat data/sync.key`. Then run this on the second server before you start it:
 
 ```bash
 docker compose build
-docker compose run --rm unhole --follow http://<hovedserveren>:8080
+docker compose run --rm unhole --follow http://<main server>:8080
 docker compose up -d
 ```
 
-Kald mellem serverne er signeret med nøglen, men ikke krypteret. Urene må højst være to minutter fra hinanden.
-Hver server har sin egen adgangskode og statistik. Skal nummer to være hovedserver, så tøm `follow` i dens
-`data/config.json`, kør `--setup-opnsense` på den, hvis du bruger det, og genstart.
+Calls between the servers are signed with the key, but not encrypted. The clocks must be within two minutes of each other,
+and both servers must run the same version. Each server has its own password and statistics. To turn the second server into
+the main server, clear `follow` in its `data/config.json`, run `--setup-opnsense` on it if you use that, and restart.
 
-## Indstillinger
+## Settings
 
-Alt ligger i `data/config.json`. Genstart efter ændringer.
+Everything is in `data/config.json`. Restart after changing the file.
 
-| Felt | |
+| Field | |
 |---|---|
-| `lists` | `{"url", "type": "block"/"allow", "enabled", "groups"}`. Hosts-filer, domænelister og `\|\|domæne^` |
-| `domains` | `{"domain", "action": "allow"/"deny", "kind": "exact"/"regex", "enabled", "groups"}`. Tilladt vinder altid |
-| `groups` | Navne. Den første gælder for klienter, der ikke er nævnt |
-| `clients` | MAC-adresse, IP eller net → grupper |
-| `names` | MAC-adresse, IP eller net → dit eget navn på websiden |
-| `hosts`, `cnames` | Lokale navne som i Pi-hole: `"10.10.1.19 pc.lan pc"` og `"web.lan,pc.lan"` |
-| `opnsense` | `url`, `domain`, `leases` (dynamiske leases med) og `ca_cert` |
-| `update_hour` | Klokketime, hvor listerne hentes |
-| `retention_days` | Dage med statistik |
-| `allow_from` | Ekstra net, der må spørge, fx `["10.20.0.0/16"]` |
+| `lists` | `{"url", "type": "block"/"allow", "enabled", "groups"}`. Hosts files, domain lists and `\|\|domain^` |
+| `domains` | `{"domain", "action": "allow"/"deny", "kind": "exact"/"regex", "enabled", "groups"}`. Allowed always wins |
+| `groups` | Names. The first one applies to clients that are not listed |
+| `clients` | MAC address, IP or network → groups |
+| `names` | MAC address, IP or network → your own name on the web page |
+| `hosts`, `cnames` | Local names as in Pi-hole: `"192.168.1.19 pc.lan pc"` and `"web.lan,pc.lan"` |
+| `opnsense` | `url`, `domain`, `leases` (include dynamic leases) and `ca_cert` |
+| `update_hour` | Hour of the day when the lists are downloaded |
+| `retention_days` | Days of statistics to keep |
+| `allow_from` | Extra networks that may ask, e.g. `["10.20.0.0/16"]` |
 
-## Det kan den ikke
+## What it cannot do
 
-Samlet statistik for flere servere, DHCP, tilføjelse af lister på websiden (de står i `config.json`) og Pi-holes `;querytype=`-regler.
+Combined statistics for several servers, act as a DHCP server, add lists on the web page (they are in `config.json`), and
+Pi-hole's `;querytype=` rules.
 
-## Test
+## Tests
 
 ```bash
-python3 tests/test_unhole.py   # kræver kun Python
-bash tests/linux.sh            # bygger billedet og tester mod rigtig Unbound, kræver docker
+python3 tests/test_unhole.py   # only needs Python
+bash tests/linux.sh            # builds the image and tests against a real Unbound, needs docker
 ```
+
+The comments in the code are in Danish.
+
+unhole is not affiliated with Pi-hole.
+
+## License
+
+[MIT](LICENSE)
