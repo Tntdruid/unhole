@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4 (2026-12-14)
+
+- Lists of web addresses, such as OpenPhish, now work. Only addresses that point to the front page of a site are used.
+
 ## 0.3 (2026-12-14)
 
 - Add, turn off and remove lists on the web page. Lists without usable domains are marked.

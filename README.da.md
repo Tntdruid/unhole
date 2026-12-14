@@ -103,7 +103,11 @@ Tilføj, slå fra og fjern lister på siden **Lister**. Indsæt et link til en h
 liste gælder for den første gruppe, til du klikker på de andre. Listerne hentes hver nat. Går det galt, bruges den seneste
 gode udgave.
 
-Står der "ingen brugbare domæner", peger linket nok på en webside eller en liste med hele webadresser i stedet for domæner.
+Lister med webadresser, fx [OpenPhish](https://github.com/openphish/public_feed), virker også. DNS kan kun blokere et helt
+websted, så unhole bruger de adresser, der peger på forsiden, og springer resten over. Ellers ville ét dårligt dokument på
+`docs.google.com` blokere Google Docs for alle.
+
+Står der "ingen brugbare domæner", peger linket nok på en webside eller en liste, der kun skjuler dele af websider.
 
 ## Grupper
 

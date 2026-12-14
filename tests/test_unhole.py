@@ -206,6 +206,24 @@ class Lists(Base):
         self.assertFalse(unhole.build_gravity(self.cfg))
         self.assertEqual(unhole.Gravity(os.path.join(self.tmp.name, "gravity.bin")).n, 1)
 
+    def test_web_addresses_only_block_whole_sites(self):
+        text = """https://svindel.example/
+http://login.bank.example.test
+HTTPS://Store.Example:8443/ fundet i dag
+https://app.example/#/login
+https://docs.google.com/forms/d/e/1/viewform
+https://docs.google.com/document/d/2
+https://butik.example/wp-content/bank.html
+https://s.example/?id=7
+https://bruger:kode@skjult.example/
+http://192.0.2.7/
+https://[vrøvl/
+https://
+plain.example
+"""
+        self.assertEqual(list(unhole.parse_list(text)), [("=", d) for d in (
+            "svindel.example", "login.bank.example.test", "store.example", "app.example", "skjult.example", "plain.example")])
+
     def test_broken_answer_does_not_stop_the_other_lists(self):
         answers = [b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\na.example\nb.example\n",
                    b"HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\na.example\n",

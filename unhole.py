@@ -257,7 +257,7 @@ EXACT, TREE, ALLOW = "=", "*", "@"
 
 
 def parse_list(text):
-    """Giver (slags, domæne) for hosts-filer, rene domænelister og ||domæne^-lister."""
+    """Giver (slags, domæne) for hosts-filer, rene domænelister, ||domæne^-lister og lister med webadresser."""
     for line in text.splitlines():
         line = line.strip().lower()
         if not line or line[0] in "#![":
@@ -268,6 +268,17 @@ def parse_list(text):
             # Regler med betingelser ($third-party o.l.) kan ikke afgøres i DNS
             if sep and rest in ("", "$important") and DOMAIN_RE.match(domain):
                 yield kind, domain
+            continue
+        if line.startswith(("http://", "https://")):
+            # DNS kan kun blokere hele webstedet. Er det forsiden, der er på listen, er det også meningen. Er det en
+            # underside, kan resten være i orden, fx et delt dokument hos Google eller en hacket butik
+            try:
+                url = urllib.parse.urlsplit(line.split()[0])
+                host = (url.hostname or "").rstrip(".")
+            except ValueError:
+                continue
+            if url.path in ("", "/") and not url.query and DOMAIN_RE.match(host):
+                yield EXACT, host
             continue
         if COSMETIC_RE.search(line.split()[0]):
             continue
@@ -331,9 +342,10 @@ def download(url, cache_base, timeout=60, limit=300 << 20):
 
 
 def lists_id(cfg):
-    """Ændres, når der kommer andre lister, så blokeringsfilen skal bygges igen. Grupperne betyder intet her."""
+    """Ændres, når der kommer andre lister, så blokeringsfilen skal bygges igen. Grupperne betyder intet her.
+    Teksten skal ændres, når parse_list får mere ud af de samme lister."""
     wanted = sorted({list_key(item) for item in cfg["lists"] if item.get("enabled", True)})
-    return hashlib.sha256(json.dumps(["per list", wanted]).encode()).hexdigest()
+    return hashlib.sha256(json.dumps(["per list, web addresses", wanted]).encode()).hexdigest()
 
 
 def list_key(item):

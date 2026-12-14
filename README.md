@@ -114,7 +114,11 @@ Add, turn off and remove lists on the **Lists** page. Paste a link to a hosts fi
 applies to the first group until you click the other groups. The lists are downloaded every night. If a download fails, the
 last good version is used.
 
-If it says "no usable domains", the link probably points to a web page or a list of full URLs, not domains.
+Lists of web addresses, such as the [OpenPhish feed](https://github.com/openphish/public_feed), work too. DNS can only block
+a whole site, so unhole uses the addresses that point to the front page and skips the rest. Otherwise one bad document on
+`docs.google.com` would block Google Docs for everyone.
+
+If it says "no usable domains", the link probably points to a web page or a list that only hides parts of web pages.
 
 ## Groups
 
