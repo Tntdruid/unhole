@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2 (2026-12-14)
+
+- HTTPS with a free certificate from Let's Encrypt through Cloudflare, renewed automatically (`--setup-cert`).
+- Fixed: the tooltip in the chart was empty.
+
 ## 0.1.1 (2026-12-14)
 
 - Fixed: unhole could not download lists or get names from OPNsense if the DNS server of the machine itself was down. It

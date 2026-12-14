@@ -544,6 +544,136 @@ class OwnDns(Base):
         self.assertEqual(look("i-serverens-egen-tråd.example"), "fejl", "må ikke vente på sig selv")
 
 
+@unittest.skipUnless(shutil.which("openssl"), "kræver openssl")
+class CertificateTests(Base):
+    """Selve hentningen prøves mod Let's Encrypts testserver i linux.sh."""
+
+    def issue(self, name, days):
+        """Som et certifikat fra Let's Encrypt, men udstedt af sig selv."""
+        key, crt = os.path.join(self.tmp.name, "k"), os.path.join(self.tmp.name, "c")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=" + name, "-addext",
+                        "subjectAltName=DNS:" + name, "-keyout", key, "-out", crt, "-days", str(days)],
+                       check=True, capture_output=True, env=dict(os.environ, MSYS_NO_PATHCONV="1"))
+        with open(key, "rb") as k, open(crt, "rb") as c:
+            return k.read(), c.read()
+
+    def test_https_redirect_and_renewal(self):
+        name = "unhole.example"
+        self.cfg.data.update(https_port=free_port(), web_port=free_port())
+        self.cfg.data["cert"] = {"names": [name], "directory": "https://acme.example/directory"}
+        cert = unhole.Certificate(self.cfg)
+        self.assertTrue(cert.due(), "intet certifikat endnu")
+        self.assertIsNone(cert.listen(None), "intet https uden certifikat")
+        chain, asked = [None], []
+        self.addCleanup(setattr, unhole, "Acme", unhole.Acme)
+        self.addCleanup(setattr, unhole, "new_key", unhole.new_key)
+
+        class FakeAcme:
+            def __init__(self, directory, key_file):
+                asked.append(directory)
+
+            def obtain(self, names, csr, dns):
+                if chain[0] is None:
+                    raise ValueError("Let's Encrypt: nej")
+                asked.append((names, dns.token))
+                return chain[0][1]
+        unhole.Acme, real_key = FakeAcme, unhole.new_key
+        self.assertFalse(cert.renew("hemmelig"))
+        self.assertEqual((cert.error, cert.valid, cert.due()), ("Let's Encrypt: nej", None, False), "prøver ikke igen med det samme")
+        chain[0] = self.issue(name, 90)
+        self.assertFalse(cert.renew("hemmelig"), "nøgle og certifikat passer ikke sammen")
+        self.assertEqual(sorted(f for f in os.listdir(self.tmp.name) if f.startswith("cert")), [])
+        unhole.new_key = lambda: chain[0][0]
+        self.assertTrue(cert.renew("hemmelig"), cert.error)
+        self.assertEqual(asked[-1], ([name], "hemmelig"))
+        self.assertFalse(cert.aging())
+        if os.name == "posix":
+            self.assertEqual(os.stat(cert.file).st_mode & 0o777, 0o600)
+
+        server = type("Server", (), {"cfg": self.cfg, "cert": cert})()
+        handler = unhole.make_web(server, "hemmelig")
+        web = cert.listen(handler)
+        self.addCleanup(web.server_close)
+        self.addCleanup(web.shutdown)
+        plain = unhole.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=plain.serve_forever, daemon=True).start()
+        self.addCleanup(plain.server_close)
+        self.addCleanup(plain.shutdown)
+
+        def get(host, secure):
+            """(status, Location, certifikatet) uden at følge omdirigeringen"""
+            with socket.create_connection(("127.0.0.1", self.cfg["https_port"] if secure else plain.server_port), 5) as s:
+                shown = None
+                if secure:
+                    trust = ssl.create_default_context(cadata=chain[0][1].decode())
+                    s = trust.wrap_socket(s, server_hostname=host)
+                    shown = s.getpeercert()["serialNumber"]
+                s.sendall(("GET / HTTP/1.0\r\nHost: %s\r\nAuthorization: Basic %s\r\n\r\n" % (
+                    host, base64.b64encode(b"x:hemmelig").decode())).encode())
+                head = s.makefile("rb").read().partition(b"\r\n\r\n")[0].decode()
+                s.close()
+            return int(head.split()[1]), (re.findall(r"Location: (\S+)", head) or [""])[0], shown
+        status, location, first = get(name, True)
+        self.assertEqual((status, location), (200, ""))
+        self.assertEqual(get(name, False)[:2], (302, "https://%s:%d/" % (name, self.cfg["https_port"])))
+        self.assertEqual(get("127.0.0.1", False)[:2], (200, ""), "med IP-adressen virker siden som før")
+        self.cfg["cert"]["names"] = ["*.example"]
+        self.assertEqual([get(h, False)[0] for h in (name, "a.b.example", "example")], [302, 200, 200], "gælder ét led")
+        self.cfg["cert"]["names"] = [name]
+        # En forbindelse, der aldrig siger noget, må ikke holde de andre oppe
+        with socket.create_connection(("127.0.0.1", self.cfg["https_port"])):
+            self.assertEqual(get(name, True)[0], 200)
+
+        # Fornyes, når en tredjedel er tilbage, og tages i brug uden genstart
+        cert.tried = -1e9
+        self.assertFalse(cert.due())
+        cert.valid = (time.time() - 61 * 86400, time.time() + 29 * 86400)
+        self.assertTrue(cert.due())
+        good, chain[0] = chain[0], None
+        self.assertFalse(cert.renew("hemmelig"))
+        chain[0] = good
+        self.assertEqual(get(name, True)[2], first, "det gamle bruges, når fornyelsen fejler")
+        chain[0] = self.issue(name, 90)
+        with open(cert.token_file, "w", encoding="utf-8") as f:
+            f.write("gemt\n")
+        self.assertTrue(cert.renew(), cert.error)
+        self.assertEqual(asked[-1][1], "gemt")
+        self.assertNotEqual(get(name, True)[2], first)
+        self.assertTrue(real_key().startswith(b"-----BEGIN PRIVATE KEY"))
+
+    def test_signature_is_what_acme_wants(self):
+        acme = unhole.Acme.__new__(unhole.Acme)
+        acme.key_file = os.path.join(self.tmp.name, "acme.key")
+        unhole.write_atomic(acme.key_file, unhole.new_key(), 0o600)
+        pub = os.path.join(self.tmp.name, "pub")
+        unhole.write_atomic(pub, unhole.openssl("pkey", "-in", acme.key_file, "-pubout"))
+        for _ in range(12):     # heltallene er ikke altid lige lange
+            raw = acme.sign(b"besked")
+            self.assertEqual(len(raw), 64)
+            ints = b""
+            for half in (raw[:32], raw[32:]):
+                n = half.lstrip(b"\0")
+                n = b"\0" + n if n[0] & 0x80 else n
+                ints += b"\x02" + bytes([len(n)]) + n
+            sig = os.path.join(self.tmp.name, "sig")
+            unhole.write_atomic(sig, b"\x30" + bytes([len(ints)]) + ints)
+            self.assertIn(b"OK", unhole.openssl("dgst", "-sha256", "-verify", pub, "-signature", sig, data=b"besked"))
+
+    def test_cloudflare_finds_the_zone(self):
+        calls = []
+
+        def call(method, path, body=None):
+            calls.append((method, path, body))
+            return [{"id": "z1"}] if path == "/zones?name=example.co.uk" else {"id": "r1"} if method == "POST" else []
+        dns = unhole.Cloudflare("x")
+        dns.call = call
+        self.assertEqual(dns.add("_acme-challenge.unhole.home.example.co.uk", "bevis"), "/zones/z1/dns_records/r1")
+        self.assertEqual([p for m, p, _ in calls if m == "GET"],
+                         ["/zones?name=" + z for z in ("unhole.home.example.co.uk", "home.example.co.uk", "example.co.uk")])
+        with self.assertRaisesRegex(ValueError, "no access"):
+            dns.add("_acme-challenge.andet.example", "bevis")
+
+
 class PasswordTests(Base):
     def test_generated_once_and_never_empty(self):
         password = unhole.load_password(self.cfg)
@@ -945,6 +1075,11 @@ class Danish(unittest.TestCase):
         block = lambda name, end: self.page.split("const %s = " % name)[1].split("\n" + end)[0]
         self.words = json.loads(block("DA", "};") + "\n}")
         self.server = [(re.compile(en), da) for en, da in json.loads(block("DA_SERVER", "].map") + "\n]")]
+
+    def test_nothing_else_is_called_t(self):
+        """Søjlernes tooltip hed også t, så det blev tomt: oversættelsen kunne ikke kaldes."""
+        self.assertEqual(len(re.findall(r"(?<![\w.\"&?-])t\s*=(?![=>])", self.page)), 1)
+        self.assertEqual(re.findall(r"\(\[?(?:\w+, )*t(?:, \w+)*\]?\) *=>|\bt *=>", self.page), [])
 
     def test_every_text_on_the_page(self):
         script = self.page.split("].map(([en, da])")[1]

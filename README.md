@@ -55,13 +55,34 @@ your own changes. If Pi-hole has a password, add `-e PIHOLE_PASSWORD=...` after 
 The lists are downloaded automatically the first time. Until then DNS works, but only your own rules block.
 
 The web page is at `http://<machine>:8080`. Any user name works, and the password is in `data/password`. The page uses
-plain HTTP, so do not reuse a password from somewhere else.
+plain HTTP until you [add a certificate](#https-with-a-real-certificate), so do not reuse a password from somewhere else.
 
 Test it from a computer before you change the DNS server on your network:
 
 ```bash
 nslookup doubleclick.net <IP of unhole>
 ```
+
+## HTTPS with a real certificate
+
+unhole can get a free certificate from Let's Encrypt and renew it by itself. No ports need to be open to the internet, but
+your domain must use Cloudflare for DNS (the free plan is fine).
+
+1. Create a token at Cloudflare under **My Profile → API Tokens → Create Token → Edit zone DNS**. Add the permission
+   **Zone → Zone → Read**, and select only your domain.
+2. Add the name on the **Names** page, e.g. `unhole.example.com`, pointing to the IP address of the machine.
+3. Port 443 must be free. Run this, and paste the token when asked:
+
+```bash
+docker compose run --rm unhole --setup-cert unhole.example.com
+docker compose restart
+```
+
+Then open `https://unhole.example.com`. The old address with the IP address and port 8080 still works, also if the
+certificate expires one day. With two servers, do this on both, each with its own name.
+
+The token is saved in `data/cloudflare.token` and the certificate with its key in `data/cert.pem`. Only root can read them.
+The name becomes visible in public certificate logs. Use `"*.example.com"` if you do not want that.
 
 ## Local names
 
@@ -124,6 +145,7 @@ Everything is in `data/config.json`. Restart after changing the file.
 | `names` | MAC address, IP or network → your own name on the web page |
 | `hosts`, `cnames` | Local names as in Pi-hole: `"192.168.1.19 pc.lan pc"` and `"web.lan,pc.lan"` |
 | `opnsense` | `url`, `domain`, `leases` (include dynamic leases) and `ca_cert` |
+| `https_port`, `cert` | Port and names for HTTPS. Use `--setup-cert` to change the names |
 | `update_hour` | Hour of the day when the lists are downloaded |
 | `retention_days` | Days of statistics to keep |
 | `allow_from` | Extra networks that may ask, e.g. `["10.20.0.0/16"]` |

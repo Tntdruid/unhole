@@ -5,13 +5,14 @@ set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
 
 NET=unhole-test SRV=unhole-test-server SRV2=unhole-test-second SLOW=unhole-test-slow CLI=unhole-test-client
+PEBBLE=unhole-test-pebble CHALL=unhole-test-challenge CF=unhole-test-cloudflare
 DATA=$(mktemp -d) DATA2=$(mktemp -d)
 S4=172.30.53.2 S6=fd53::2 S6B=fd53::53 C4=172.30.53.3 C6=fd53::3 C6B=fd53::beef
 S6P=2a0f:53::2 C6P=2a0f:53::beef
 failed=0
 
 cleanup() {
-    docker rm -f $SRV $SRV2 $SLOW $CLI >/dev/null 2>&1
+    docker rm -f $SRV $SRV2 $SLOW $CLI $PEBBLE $CHALL $CF >/dev/null 2>&1
     docker network rm $NET >/dev/null 2>&1
     sudo rm -rf "$DATA" "$DATA2"
 }
@@ -122,8 +123,54 @@ docker rm -f $SLOW >/dev/null
 T4=172.30.53.4
 check "Nummer to får adgang"             'It works: [0-9]+ lists and 1 rules' \
     "$(sudo cat "$DATA/sync.key" | docker run --rm -i --network $NET -v "$DATA2:/data" unhole --follow http://$S4:8080 2>&1)"
+
+# Certifikat fra Pebble, Let's Encrypts egen testserver. CF spiller Cloudflare og giver bevisets navn videre til Pebbles DNS
+docker run -d --name $CHALL --network $NET --ip 172.30.53.21 ghcr.io/letsencrypt/pebble-challtestsrv:latest -defaultIPv6 "" -defaultIPv4 127.0.0.1 >/dev/null
+docker run -d --name $PEBBLE --network $NET --ip 172.30.53.22 --network-alias pebble ghcr.io/letsencrypt/pebble:latest \
+    -config test/config/pebble-config.json -strict -dnsserver $CHALL:8053 >/dev/null
+docker cp $PEBBLE:/test/certs/pebble.minica.pem "$DATA2/pebble.pem" 2>/dev/null
+docker run -d --name $CF --network $NET --ip 172.30.53.23 --network-alias cf --entrypoint python3 unhole -u -c "$(cat <<EOF
+import http.server, json, urllib.request
+class Cloudflare(http.server.BaseHTTPRequestHandler):
+    made = {}
+    def answer(self, result, code=200):
+        raw = json.dumps({"result": result, "errors": [] if code == 200 else [{"message": "Invalid API Token"}]}).encode()
+        self.send_response(code); self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
+    def tell(self, path, **body):
+        urllib.request.urlopen("http://$CHALL:8055/" + path, json.dumps(body).encode()).read()
+    def do_GET(self):
+        if self.headers["Authorization"] != "Bearer rigtig": return self.answer(None, 403)
+        self.answer([{"id": "z"}] if self.path == "/zones?name=example.test" else [])
+    def do_POST(self):
+        new = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.made["r%d" % len(self.made)] = new["name"]
+        self.tell("set-txt", host=new["name"] + ".", value=new["content"])
+        self.answer({"id": "r%d" % (len(self.made) - 1)})
+    def do_DELETE(self):
+        name = self.made[self.path.rpartition("/")[2]]
+        self.tell("clear-txt", host=name + "."); print("fjernet", name); self.answer({})
+http.server.ThreadingHTTPServer(("", 8090), Cloudflare).serve_forever()
+EOF
+)" >/dev/null
+sudo python3 - "$DATA2/config.json" <<'EOF'
+import json, sys
+c = json.load(open(sys.argv[1])); c["cert"] = {"names": [], "directory": "https://pebble:14000/dir", "cloudflare_api": "http://cf:8090"}
+json.dump(c, open(sys.argv[1], "w"))
+EOF
+cert() { docker run --rm -i --network $NET -e SSL_CERT_FILE=/data/pebble.pem -v "$DATA2:/data" unhole --setup-cert unhole.example.test 2>&1; }
+check "Forkert Cloudflare-nøgle"         'nothing was changed: Cloudflare: Invalid API Token' "$(echo forkert | cert)"
+check "Certifikat hentes"                'the certificate is valid until' "$(echo rigtig | cert)"
+check "Beviset i DNS er fjernet igen"    '^fjernet _acme-challenge.unhole.example.test$' "$(docker logs $CF 2>&1)"
+check "Nøglerne kan kun læses af root"   '^600 600 600 $'       "$(sudo stat -c %a "$DATA2/cert.pem" "$DATA2/acme.key" "$DATA2/cloudflare.token" | tr '\n' ' ')"
 docker run -d --name $SRV2 --network $NET --ip $T4 -e UNHOLE_PASSWORD=test -v "$DATA2:/data" unhole >/dev/null
 wait_for "Nummer to blokerer efter samme regler" 60 "ask @$T4 www.example.org A +short | grep -qx 0.0.0.0"
+docker exec $CLI apk add --no-cache -q openssl
+check "https bruger certifikatet"        'DNS:unhole.example.test' \
+    "$(docker exec $CLI sh -c "echo | openssl s_client -connect $T4:443 -servername unhole.example.test 2>/dev/null | openssl x509 -noout -ext subjectAltName" 2>&1)"
+check "Websiden virker over https"       '^200$' \
+    "$(docker exec $CLI curl -sk -o /dev/null -w '%{http_code}' -u x:test --resolve unhole.example.test:443:$T4 https://unhole.example.test/)"
+check "Navnet sendes videre til https"   '^302 https://unhole.example.test/$' \
+    "$(docker exec $CLI curl -s -o /dev/null -w '%{http_code} %{redirect_url}' --resolve unhole.example.test:8080:$T4 http://unhole.example.test:8080/)"
 wait_for "Nummer to henter selv listerne" 120 "ask @$T4 doubleclick.net A +short | grep -qx 0.0.0.0"
 check "Lokalt navn på nummer to"         "^$C4\$"               "$(ask @$T4 klient.lan A +short)"
 docker exec $CLI curl -fsS -u x:test -H 'X-Unhole: 1' -d '{"domain":"iana.org","action":"deny"}' "http://$T4:8080/api/domain" >/dev/null

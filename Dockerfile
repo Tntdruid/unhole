@@ -1,6 +1,6 @@
 FROM python:3.13-alpine
-# unbound: opslag, dnssec-root: rodnøglen, iproute2: "ip neigh" kobler IP-adresser til MAC-adresser
-RUN apk add --no-cache unbound dnssec-root iproute2 tzdata
+# unbound: opslag, dnssec-root: rodnøglen, iproute2: "ip neigh" kobler IP-adresser til MAC-adresser, openssl: certifikat
+RUN apk add --no-cache unbound dnssec-root iproute2 openssl tzdata
 WORKDIR /app
 COPY unhole.py index.html unbound.conf ./
 RUN unbound-checkconf /app/unbound.conf

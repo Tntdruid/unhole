@@ -47,13 +47,34 @@ Genstart med `docker compose restart` efter en import.
 Første gang hentes listerne af sig selv. Indtil da virker DNS, men kun dine egne regler blokerer.
 
 Websiden ligger på `http://<maskinen>:8080`. Brugernavnet er ligegyldigt, og adgangskoden ligger i `data/password`.
-Siden bruger almindelig HTTP, så genbrug ikke en adgangskode fra andre steder.
+Siden bruger almindelig HTTP, indtil du [tilføjer et certifikat](#https-med-et-rigtigt-certifikat), så genbrug ikke en adgangskode fra andre steder.
 
 Test fra en pc, før du ændrer noget i OPNsense:
 
 ```powershell
 nslookup doubleclick.net <unholes IP>
 ```
+
+## HTTPS med et rigtigt certifikat
+
+unhole kan hente et gratis certifikat fra Let's Encrypt og selv forny det. Ingen porte skal åbnes mod internettet, men dit
+domæne skal bruge Cloudflare til DNS (gratis-udgaven er nok).
+
+1. Lav en nøgle hos Cloudflare under **My Profile → API Tokens → Create Token → Edit zone DNS**. Tilføj rettigheden
+   **Zone → Zone → Read**, og vælg kun dit domæne.
+2. Tilføj navnet på siden **Navne**, fx `unhole.eksempel.dk`, så det peger på maskinens IP-adresse.
+3. Port 443 skal være ledig. Kør dette, og indsæt nøglen, når den spørger:
+
+```bash
+docker compose run --rm unhole --setup-cert unhole.eksempel.dk
+docker compose restart
+```
+
+Åbn så `https://unhole.eksempel.dk`. Den gamle adresse med IP-adresse og port 8080 virker stadig, også hvis certifikatet en
+dag udløber. Har du to servere, så gør det på dem begge med hvert sit navn.
+
+Cloudflare-nøglen gemmes i `data/cloudflare.token`, og certifikatet med dets nøgle i `data/cert.pem`. Kun root kan læse dem.
+Navnet bliver synligt i offentlige certifikatlister. Brug `"*.eksempel.dk"`, hvis du ikke vil have det.
 
 ## Lokale navne fra OPNsense
 
@@ -113,6 +134,7 @@ Alt ligger i `data/config.json`. Genstart efter ændringer.
 | `names` | MAC-adresse, IP eller net → dit eget navn på websiden |
 | `hosts`, `cnames` | Lokale navne som i Pi-hole: `"192.168.1.19 pc.lan pc"` og `"web.lan,pc.lan"` |
 | `opnsense` | `url`, `domain`, `leases` (dynamiske leases med) og `ca_cert` |
+| `https_port`, `cert` | Port og navne til HTTPS. Ret navnene med `--setup-cert` |
 | `update_hour` | Klokketime, hvor listerne hentes |
 | `retention_days` | Dage med statistik |
 | `allow_from` | Ekstra net, der må spørge, fx `["10.20.0.0/16"]` |

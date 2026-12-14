@@ -9,9 +9,10 @@ Unbound, det selv starter og holder i live, og viser statistik på en webside.
   unhole.py --setup-opnsense URL DOMÆNE
                                  hent lokale navne fra Kea DHCP på OPNsense hvert 5. minut
   unhole.py --follow URL         følg en anden unhole, så de to har samme regler
+  unhole.py --setup-cert NAVN    hent og forny et certifikat fra Let's Encrypt, så websiden får https
   unhole.py --update             hent listerne igen og byg blokeringsfilen
 
-Kræver kun Python 3.10+ og Unbound.
+Kræver kun Python 3.10+ og Unbound, og openssl til certifikatet.
 """
 import argparse
 import array
@@ -64,6 +65,8 @@ DEFAULTS = {
     "hosts": [],
     "cnames": [],
     "follow": "",
+    "https_port": 443,
+    "cert": {"names": [], "directory": "https://acme-v02.api.letsencrypt.org/directory"},
     "opnsense": {"url": "", "domain": "", "leases": True, "ca_cert": ""},
 }
 
@@ -225,9 +228,11 @@ class Config:
             write_atomic(self.path, json.dumps(self.data, indent=2, ensure_ascii=False).encode("utf-8"))
 
 
-def write_atomic(path, data):
+def write_atomic(path, data, mode=0o666):
     tmp = path + ".tmp"
-    with open(tmp, "wb") as f:
+    if os.path.exists(tmp):
+        os.remove(tmp)      # en gammel kunne have andre rettigheder
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), mode), "wb") as f:
         f.write(data)
         f.flush()
         os.fsync(f.fileno())
@@ -693,6 +698,273 @@ def setup_opnsense(cfg, url, domain):
     with os.fdopen(os.open(kea.key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
         f.write("key=%s\nsecret=%s\n" % (key, secret))
     print("It works: %d names. Restart unhole to start using it." % len(kea.hosts))
+
+
+# --- Certifikat -------------------------------------------------------------
+
+class Cloudflare:
+    """Laver og fjerner de TXT-navne, som beviser, at domænet er dit."""
+
+    def __init__(self, token, api=None):
+        self.token, self.api = token, api or "https://api.cloudflare.com/client/v4"
+
+    def call(self, method, path, body=None):
+        request = urllib.request.Request(self.api + path, method=method, data=json.dumps(body).encode() if body else None, headers={
+            "User-Agent": "unhole", "Content-Type": "application/json", "Authorization": "Bearer " + self.token})
+        try:
+            with urllib.request.urlopen(request, timeout=30) as r:
+                return json.loads(r.read())["result"]
+        except urllib.error.HTTPError as e:
+            try:
+                why = "; ".join(x["message"] for x in json.loads(e.read())["errors"])
+            except (ValueError, KeyError, TypeError):
+                why = ""
+            raise ValueError("Cloudflare: %s" % (why or "HTTP %d" % e.code)) from None
+
+    def add(self, name, value):
+        parts = name.split(".")
+        for i in range(1, len(parts) - 1):
+            zones = self.call("GET", "/zones?name=" + urllib.parse.quote(".".join(parts[i:])))
+            if zones:
+                path = "/zones/%s/dns_records" % zones[0]["id"]
+                return path + "/" + self.call("POST", path, {"type": "TXT", "name": name, "content": value, "ttl": 60})["id"]
+        raise ValueError("Cloudflare: the token has no access to %s" % ".".join(parts[1:]))
+
+    def remove(self, path):
+        self.call("DELETE", path)
+
+
+def openssl(*args, data=None):
+    done = subprocess.run(["openssl", *args], input=data, capture_output=True, timeout=60, check=False)
+    if done.returncode:
+        raise ValueError("openssl: " + (done.stderr.decode("utf-8", "replace").strip().splitlines() or ["error"])[-1])
+    return done.stdout
+
+
+def new_key():
+    return openssl("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256")
+
+
+def b64(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+class Acme:
+    """Det af ACME (RFC 8555), der skal til for at få et certifikat fra Let's Encrypt med et TXT-navn som bevis."""
+
+    WAIT = 15       # så længe får DNS-udbyderen til at vise det nye navn
+
+    def __init__(self, directory, key_file):
+        self.key_file, self.kid, self.nonce = key_file, None, None
+        if not os.path.exists(key_file):
+            write_atomic(key_file, new_key(), 0o600)
+        raw = openssl("pkey", "-in", key_file, "-pubout", "-outform", "DER")
+        self.jwk = {"crv": "P-256", "kty": "EC", "x": b64(raw[-64:-32]), "y": b64(raw[-32:])}
+        with self.open(directory) as r:
+            self.urls = json.loads(r.read())
+        self.kid = self.post(self.urls["newAccount"], {"termsOfServiceAgreed": True})[0]["Location"]
+
+    @staticmethod
+    def open(url, data=None, method=None):
+        return urllib.request.urlopen(urllib.request.Request(url, data=data, method=method, headers={
+            "User-Agent": "unhole", "Content-Type": "application/jose+json"}), timeout=30)
+
+    def sign(self, data):
+        der = openssl("dgst", "-sha256", "-sign", self.key_file, data=data)
+        # SEQUENCE af to heltal, som ACME vil have som 32 byte hver
+        end = 4 + der[3]
+        return b"".join(int.from_bytes(n, "big").to_bytes(32, "big") for n in (der[4:end], der[end + 2:]))
+
+    def post(self, url, payload=None):
+        """Signeret kald. Uden payload er det ACME's måde at hente noget på. Giver (headere, svar)."""
+        for _ in range(4):
+            if not self.nonce:
+                with self.open(self.urls["newNonce"], method="HEAD") as r:
+                    self.nonce = r.headers["Replay-Nonce"]
+            head = {"alg": "ES256", "nonce": self.nonce, "url": url, **({"kid": self.kid} if self.kid else {"jwk": self.jwk})}
+            head, body = b64(json.dumps(head).encode()), b64(json.dumps(payload).encode()) if payload is not None else ""
+            data = {"protected": head, "payload": body, "signature": b64(self.sign(("%s.%s" % (head, body)).encode()))}
+            try:
+                with self.open(url, json.dumps(data).encode()) as r:
+                    self.nonce = r.headers.get("Replay-Nonce")
+                    raw = r.read()
+                    return r.headers, json.loads(raw) if "json" in r.headers.get("Content-Type", "") else raw
+            except urllib.error.HTTPError as e:
+                self.nonce = e.headers.get("Replay-Nonce")
+                try:
+                    problem = json.loads(e.read())
+                except ValueError:
+                    problem = {}
+                if not str(problem.get("type")).endswith(":badNonce"):
+                    raise ValueError("Let's Encrypt: %s" % problem.get("detail", "HTTP %d" % e.code)) from None
+        raise ValueError("Let's Encrypt: bad nonce")
+
+    def wait(self, url, *busy):
+        for _ in range(60):
+            answer = self.post(url)[1]
+            if answer["status"] not in busy:
+                return answer
+            time.sleep(2)
+        raise ValueError("Let's Encrypt: no result in time")
+
+    def obtain(self, names, csr, dns):
+        """Certifikatet med hele kæden som PEM."""
+        headers, order = self.post(self.urls["newOrder"], {"identifiers": [{"type": "dns", "value": n} for n in names]})
+        thumb = b64(hashlib.sha256(json.dumps(self.jwk, sort_keys=True, separators=(",", ":")).encode()).digest())
+        made, proofs = [], []
+        try:
+            for url in order["authorizations"]:
+                authz = self.post(url)[1]
+                if authz["status"] != "valid":
+                    proof = next(c for c in authz["challenges"] if c["type"] == "dns-01")
+                    value = b64(hashlib.sha256(("%s.%s" % (proof["token"], thumb)).encode()).digest())
+                    made.append(dns.add("_acme-challenge." + authz["identifier"]["value"], value))
+                    proofs.append((url, proof["url"]))
+            if proofs:
+                time.sleep(self.WAIT)
+            for url, proof in proofs:
+                self.post(proof, {})
+                authz = self.wait(url, "pending")
+                if authz["status"] != "valid":
+                    why = [c["error"]["detail"] for c in authz["challenges"] if c.get("error")]
+                    raise ValueError("Let's Encrypt: %s" % "; ".join(why or [authz["status"]]))
+            self.post(order["finalize"], {"csr": b64(csr)})
+            order = self.wait(headers["Location"], "pending", "ready", "processing")
+            if order["status"] != "valid":
+                raise ValueError("Let's Encrypt: %s" % order.get("error", {}).get("detail", order["status"]))
+            return self.post(order["certificate"])[1]
+        finally:
+            for path in made:
+                try:
+                    dns.remove(path)
+                except (OSError, ValueError) as e:
+                    log.warning("Could not remove the DNS record used for the certificate: %s", e)
+
+
+class Certificate:
+    """Henter og fornyer certifikatet til websiden. Nøgle og certifikat ligger i én fil, så de altid passer sammen."""
+
+    def __init__(self, cfg):
+        self.cfg, self.error, self.tried = cfg, "", -1e9
+        self.file, self.token_file = os.path.join(cfg.dir, "cert.pem"), os.path.join(cfg.dir, "cloudflare.token")
+        self.context = None
+        self.valid = self.read()
+
+    @property
+    def names(self):
+        return self.cfg["cert"].get("names") or []
+
+    def read(self):
+        """(gyldigt fra, gyldigt til) i sekunder, eller None."""
+        if not self.names or not os.path.exists(self.file):
+            return None
+        try:
+            found = dict(line.split("=", 1) for line in
+                         openssl("x509", "-in", self.file, "-noout", "-startdate", "-enddate").decode().splitlines())
+            return ssl.cert_time_to_seconds(found["notBefore"]), ssl.cert_time_to_seconds(found["notAfter"])
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as e:
+            log.warning("Could not read the certificate: %s", e)
+            return None
+
+    def aging(self):
+        """Den sidste tredjedel af levetiden bruges til at forny, uanset hvor længe certifikater holder."""
+        return not self.valid or self.valid[1] - time.time() < (self.valid[1] - self.valid[0]) / 3
+
+    def due(self):
+        # Let's Encrypt lukker for et navn, der prøves for tit
+        return bool(self.names) and self.aging() and time.monotonic() - self.tried > 6 * 3600
+
+    def renew(self, token=None):
+        self.tried = time.monotonic()
+        new = self.file + ".new"
+        try:
+            if token is None:
+                with open(self.token_file, encoding="utf-8") as f:
+                    token = f.read().strip()
+            options = self.cfg["cert"]
+            acme = Acme(options["directory"], os.path.join(self.cfg.dir, "acme.key"))
+            key_pem = new_key()
+            write_atomic(new, key_pem, 0o600)
+            csr = openssl("req", "-new", "-key", new, "-subj", "/", "-outform", "DER",
+                          "-addext", "subjectAltName=" + ",".join("DNS:" + n for n in self.names))
+            chain = acme.obtain(self.names, csr, Cloudflare(token, options.get("cloudflare_api")))
+            write_atomic(new, key_pem + chain, 0o600)
+            ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(new)    # fejler, hvis de to ikke passer sammen
+            os.replace(new, self.file)
+            self.valid, self.error = self.read(), ""
+            if self.context:
+                self.context.load_cert_chain(self.file)
+            log.info("New certificate for %s", ", ".join(self.names))
+        except (OSError, ValueError, KeyError, TypeError, StopIteration, subprocess.SubprocessError) as e:
+            self.error = str(getattr(e, "reason", "") or e) or type(e).__name__
+            log.warning("Could not get a certificate: %s", self.error)
+            if os.path.exists(new):
+                os.remove(new)
+        return not self.error
+
+    def listen(self, handler):
+        """Start https, når der er et certifikat. Siden på den almindelige port bliver ved med at virke."""
+        if self.context or not self.valid:
+            return None
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+
+        class Web(ThreadingHTTPServer):
+            daemon_threads = True
+
+            def finish_request(self, request, client_address):
+                # Her er vi i forbindelsens egen tråd, så en langsom klient ikke holder de andre oppe
+                request.settimeout(30)
+                try:
+                    with context.wrap_socket(request, server_side=True) as secure:
+                        self.RequestHandlerClass(secure, client_address, self)
+                except OSError:
+                    pass
+        try:
+            context.load_cert_chain(self.file)
+            web = Web(("", self.cfg["https_port"]), handler)
+        except OSError as e:
+            self.error = "port %d: %s" % (self.cfg["https_port"], e.strerror or e)
+            log.warning("Could not start https on %s", self.error)
+            return None
+        self.context = context
+        threading.Thread(target=web.serve_forever, daemon=True).start()
+        log.info("Web page on https://%s", self.names[0])
+        return web
+
+    async def run(self, handler):
+        loop, web = asyncio.get_running_loop(), self.listen(handler)
+        try:
+            while True:
+                if self.due():
+                    await loop.run_in_executor(None, self.renew)
+                    web = web or self.listen(handler)
+                await asyncio.sleep(60)
+        finally:
+            if web:
+                web.shutdown()
+                web.server_close()
+
+
+def setup_cert(cfg, names):
+    """Spørger efter Cloudflare-nøglen, henter certifikatet og gemmer det hele, hvis det lykkes."""
+    names = ["*." + local_name(n[2:]) if n.startswith("*.") else local_name(n) for n in names]
+    if any(n.count(".") < (2 if n.startswith("*.") else 1) for n in names):
+        raise SystemExit("The name must be in a domain you own, e.g. unhole.example.com")
+    print("Let's Encrypt issues the certificate. By continuing you accept its terms: https://letsencrypt.org/repository/")
+    print("The name becomes visible in public certificate logs.")
+    token = getpass.getpass("Cloudflare API token (hidden): ").strip()
+    cfg.data["cert"] = dict(cfg["cert"], names=names)
+    cert = Certificate(cfg)
+    print("This takes about a minute ...")
+    if not cert.renew(token):
+        raise SystemExit("It did not work, and nothing was changed: " + cert.error)
+    write_atomic(cert.token_file, token.encode(), 0o600)
+    cfg.save()
+    print("It works: the certificate is valid until %s. Restart unhole to start using it."
+          % time.strftime("%Y-%m-%d", time.gmtime(cert.valid[1])))
+    for name in names:
+        if not name.startswith("*.") and not own_addresses(cfg, name):
+            print("Remember to add %s on the Names page, pointing to the IP address of this machine." % name)
 
 
 # --- Flere servere ----------------------------------------------------------
@@ -1284,6 +1556,7 @@ class Server:
         self.gravity = Gravity(os.path.join(cfg.dir, "gravity.bin"))
         self.kea = Kea(cfg)
         self.sync = Sync(cfg)
+        self.cert = Certificate(cfg)
         self.reload()
 
     def reload(self, gravity=False):
@@ -1796,6 +2069,16 @@ def make_web(server, password):
             self.send(401, {"error": "Log in"}, extra=[("WWW-Authenticate", 'Basic realm="unhole"')])
             return False
 
+        def to_https(self):
+            """Kommer du med det navn, certifikatet gælder for, så brug det. Med en IP-adresse virker siden som før."""
+            host = self.headers.get("Host", "").partition(":")[0].lower()
+            if isinstance(self.connection, ssl.SSLSocket) or not server.cert.context or not (
+                    {host, "*." + host.partition(".")[2]} & set(server.cert.names)):
+                return False
+            port = server.cfg["https_port"]
+            self.send(302, b"", extra=[("Location", "https://%s%s/" % (host, "" if port == 443 else ":%d" % port))])
+            return True
+
         def do_GET(self):
             if self.path == "/api/sync":
                 if not self.from_server():
@@ -1804,6 +2087,8 @@ def make_web(server, password):
                     self.send(409, {"error": "it follows another server itself"})
                 else:
                     self.send(200, server.sync.export(server))
+                return
+            if self.path == "/" and self.to_https():
                 return
             if not self.allowed():
                 return
@@ -1818,6 +2103,7 @@ def make_web(server, password):
                 u = server.unbound
                 data.update(gravity=server.gravity.n, lists=server.gravity.info["lists"],
                             names=len(server.policy.forward), names_error=server.kea.lasting_error(),
+                            cert_error=server.cert.error,
                             sync=server.sync.status(),
                             updated=server.gravity.info["time"], updating=server.updating,
                             paused=max(0, round(server.paused_until - time.time())),
@@ -2011,7 +2297,8 @@ async def serve(cfg, conf):
     server.sync.key()   # laver nøglen første gang, så den er klar til den næste server
     await server.start(cfg["dns_port"])
     use_own_dns(cfg, threading.get_ident())
-    web = ThreadingHTTPServer(("", cfg["web_port"]), make_web(server, load_password(cfg)))
+    handler = make_web(server, load_password(cfg))
+    web = ThreadingHTTPServer(("", cfg["web_port"]), handler)
     web.daemon_threads = True
     threading.Thread(target=web.serve_forever, daemon=True).start()
     log.info("DNS on port %d, web page on port %d, %d domains on the lists",
@@ -2020,7 +2307,7 @@ async def serve(cfg, conf):
     for sig in (signal.SIGTERM, signal.SIGINT):
         server.loop.add_signal_handler(sig, stop.set)
     jobs = [asyncio.create_task(server.unbound.run()), asyncio.create_task(server.housekeeping()),
-            asyncio.create_task(server.follow()),
+            asyncio.create_task(server.follow()), asyncio.create_task(server.cert.run(handler)),
             asyncio.create_task(stop.wait())]
     # Dør en af opgaverne uventet, stopper vi, så Docker kan starte forfra
     done, _ = await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
@@ -2040,6 +2327,7 @@ def main():
     p.add_argument("--unbound-conf", default=os.path.join(HERE, "unbound.conf"))
     p.add_argument("--import-pihole", metavar="URL", help="password, if there is one, in PIHOLE_PASSWORD")
     p.add_argument("--setup-opnsense", nargs=2, metavar=("URL", "DOMAIN"), help="asks for the API key")
+    p.add_argument("--setup-cert", nargs="+", metavar="NAME", help="gets a certificate, asks for a Cloudflare API token")
     p.add_argument("--follow", metavar="URL", help="asks for the key in data/sync.key on the server to follow")
     p.add_argument("--update", action="store_true")
     args = p.parse_args()
@@ -2049,6 +2337,9 @@ def main():
         import_pihole(cfg, args.import_pihole, os.environ.get("PIHOLE_PASSWORD"))
     elif args.setup_opnsense:
         setup_opnsense(cfg, *args.setup_opnsense)
+    elif args.setup_cert:
+        use_own_dns(cfg)
+        setup_cert(cfg, args.setup_cert)
     elif args.follow:
         setup_follow(cfg, args.follow)
     elif args.update:
