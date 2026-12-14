@@ -206,6 +206,33 @@ class Lists(Base):
         self.assertFalse(unhole.build_gravity(self.cfg))
         self.assertEqual(unhole.Gravity(os.path.join(self.tmp.name, "gravity.bin")).n, 1)
 
+    def test_broken_answer_does_not_stop_the_other_lists(self):
+        answers = [b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\na.example\nb.example\n",
+                   b"HTTP/1.1 200 OK\r\nContent-Length: 999\r\n\r\na.example\n",
+                   b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nff\r\na.example\n", b"noget sludder\r\n\r\n"]
+        with socket.create_server(("127.0.0.1", 0)) as s:
+            def serve():
+                for answer in answers:
+                    c = s.accept()[0]
+                    c.recv(4096)
+                    c.sendall(answer)
+                    c.close()
+            threading.Thread(target=serve, daemon=True).start()
+            got = [unhole.download("http://127.0.0.1:%d/" % s.getsockname()[1], os.path.join(self.tmp.name, "x")) for _ in answers]
+        self.assertEqual([text for text, _ in got], ["a.example\nb.example\n"] * 4, "en halv liste må ikke erstatte en hel")
+        self.assertEqual([status for _, status in got[:2]], ["downloaded", "the download was cut off, using the old one"])
+        self.assertTrue(all("using the old one" in status for _, status in got[2:]), got)
+
+    def test_files_of_removed_lists_are_deleted(self):
+        cache = os.path.join(self.tmp.name, "lists")
+        os.makedirs(cache)
+        keep = [unhole.hashlib.sha256(u.encode()).hexdigest()[:20] + ".txt" for u in ("http://x/0", "http://x/1")]
+        for name in (*keep, "gammel.txt", "gammel.json"):
+            with open(os.path.join(cache, name), "w", encoding="utf-8"):
+                pass
+        self.gravity(("a.example\n", {}), ("b.example\n", {"enabled": False}))
+        self.assertEqual(sorted(os.listdir(cache)), sorted(keep))
+
     def test_download_keeps_old_list_on_error(self):
         state = {"code": 200, "body": b"a.example\n"}
 
@@ -931,6 +958,48 @@ class SyncTests(unittest.TestCase):
         self.assertEqual((post("/api/client/forget", id=TV), post("/api/client/forget", id=TV)), (200, 400))
         self.assertEqual(second.policy.client_mask("10.0.0.9", TV), 1)
 
+    def test_lists(self):
+        main, second = self.pair()
+        second.sync.pull(second)
+        post = lambda action, url, kind="block": self.post(second, "/api/list", {"action": action, "url": url, "type": kind})
+        real, texts = unhole.download, {"http://l": "gammel.example\n", "https://n/x.txt": "ny.example\n", "https://n/ok": "ny.example\n"}
+        unhole.download = lambda url, base: (texts[url], "downloaded")
+        self.addCleanup(setattr, unhole, "download", real)
+
+        def build():
+            for server in (main, second):
+                self.assertTrue(unhole.build_gravity(server.cfg))
+                server.reload(True)
+        verdict = lambda name, mask=1: [s.policy.decide(name, mask) for s in (main, second)]
+        build()
+        self.assertEqual(post("add", " https://n/x.txt "), (200, {"ok": True}))
+        self.assertEqual(second.cfg["lists"], main.cfg["lists"])
+        self.assertEqual(main.cfg["lists"][1], {"url": "https://n/x.txt", "type": "block", "enabled": True, "groups": ["Default"]})
+        build()
+        self.assertEqual((verdict("ny.example"), verdict("ny.example", 2)), (["list"] * 2, [None] * 2))
+        # Slået fra gælder med det samme, også før filen er bygget igen, og den kan slås til igen
+        self.assertEqual(post("off", "https://n/x.txt")[0], 200)
+        self.assertEqual((verdict("ny.example"), verdict("gammel.example")), ([None] * 2, ["list"] * 2))
+        self.assertEqual(post("on", "https://n/x.txt")[0], 200)
+        self.assertEqual(verdict("ny.example"), ["list"] * 2)
+        self.assertEqual(post("add", "https://n/ok", "allow")[0], 200)
+        build()
+        self.assertEqual(verdict("ny.example"), [""] * 2)
+        self.assertEqual(post("add", "https://n/x.txt")[1], {"error": "This list is already there"})
+        for bad in ("", "n/x.txt", "ftp://n/x", "file:///etc/passwd", "https://", "https://n:port/x", "https://n/a b", "https://n/\n", "https://ø/x",
+                    "https://n/" + "x" * 2000):
+            self.assertEqual(post("add", bad + "x" if bad.endswith("\n") else bad)[0], 400, bad)
+        self.assertEqual([post("remove", "https://findes/ikke")[0], post("andet", "http://l")[0], post("add", "http://l", "andet")[0]], [400] * 3)
+        self.assertEqual([post("remove", "https://n/ok", "allow")[0], post("remove", "https://n/x.txt")[0]], [200, 200])
+        self.assertEqual(verdict("ny.example"), [None] * 2)
+        # Nummer to følger ikke en server uden lister, så den sidste kan kun slås fra
+        self.assertEqual(post("remove", "http://l")[0], 400)
+        self.assertEqual(post("off", "http://l")[0], 200)
+        build()
+        self.assertEqual((main.gravity.n, verdict("gammel.example")), (0, [None] * 2))
+        self.assertEqual(main.gravity.info["id"], unhole.lists_id(main.cfg), "bygges ikke om hver time")
+        self.assertTrue(second.sync.pull(second), second.sync.error)
+
     def test_own_device_names(self):
         main, second = self.pair()
         main.kea.hosts = ["# %s tv.lan" % TV]
@@ -1094,7 +1163,7 @@ class Danish(unittest.TestCase):
         with open(os.path.join(ROOT, "unhole.py"), encoding="utf-8") as f:
             tree = ast.parse(f.read())
         change = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name in (
-            "change_rule", "change_group", "add_record", "remove_record", "name_client")]
+            "change_rule", "change_group", "change_list", "add_record", "remove_record", "name_client")]
         self.assertGreaterEqual(len(change), 4)
         texts = {n.value for f in change for n in ast.walk(f) if isinstance(n, ast.Constant) and isinstance(n.value, str)
                  and n.value != ast.get_docstring(f, clean=False) and re.match(r"(%s |[A-Z][A-Za-z]* |unhole )[a-z]+", n.value)}

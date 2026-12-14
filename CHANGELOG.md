@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3 (2026-12-14)
+
+- Add, turn off and remove lists on the web page. Lists without usable domains are marked.
+- Fixed: if a download was cut off, the half list replaced the good one.
+- Fixed: one list with a broken answer could stop the download of all lists.
+
 ## 0.2 (2026-12-14)
 
 - HTTPS with a free certificate from Let's Encrypt through Cloudflare, renewed automatically (`--setup-cert`).

@@ -25,6 +25,7 @@ import functools
 import getpass
 import hashlib
 import hmac
+import http.client
 import ipaddress
 import json
 import logging
@@ -310,6 +311,8 @@ def download(url, cache_base, timeout=60, limit=300 << 20):
             raw = r.read(limit + 1)
             if len(raw) > limit:
                 raise ValueError("the list is too big")
+            if r.length:    # Python melder ikke selv, at forbindelsen blev afbrudt, når man læser med en grænse
+                raise ValueError("the download was cut off")
             text = raw.decode("utf-8", "replace")
             # En tom side eller en fejlside må ikke slette en god liste
             if old and next(parse_list(text), None) is None and next(parse_list(old), None) is not None:
@@ -322,8 +325,8 @@ def download(url, cache_base, timeout=60, limit=300 << 20):
         if e.code == 304 and old is not None:
             return old, "unchanged"
         error = "HTTP %d" % e.code
-    except (OSError, ValueError) as e:
-        error = str(e)
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        error = str(e) or type(e).__name__
     return old, error + (", using the old one" if old is not None else "")
 
 
@@ -363,7 +366,12 @@ def build_gravity(cfg):
             found[k] = mask_index.setdefault(new, new)
         report.append({"url": url, "type": item.get("type", "block"), "domains": count, "status": status})
         log.info("%8d  %s  (%s)", count, url, status)
-    if cfg["lists"] and not found:
+    # Filer fra lister, du har fjernet. En liste, der er slået fra, beholder sin
+    known = {hashlib.sha256(item["url"].encode()).hexdigest()[:20] for item in cfg["lists"]}
+    for name in os.listdir(cache):
+        if name.partition(".")[0] not in known:
+            os.remove(os.path.join(cache, name))
+    if report and not found:
         log.error("No domains found - keeping the old block file")
         return False
     keys = array.array("Q", sorted(found))
@@ -2000,6 +2008,41 @@ def remove_record(server, kind, line):
     return {"note": "These aliases no longer work: " + ", ".join(gone)} if gone else True
 
 
+def change_list(server, action, url, kind):
+    """Tilføj, fjern eller slå en liste til og fra. Blokeringsfilen bygges igen bagefter, men det, der er slået fra,
+    holder op med at gælde med det samme."""
+    url, cfg = url.strip(), server.cfg
+    if action not in ("add", "remove", "on", "off") or kind not in ("block", "allow"):
+        return False
+    with cfg.lock:
+        same = [x for x in cfg["lists"] if list_key(x) == (url, kind)]
+        if action == "add":
+            try:
+                parts = urllib.parse.urlsplit(url)
+                fine = parts.scheme in ("http", "https") and parts.hostname and parts.port != 0
+            except ValueError:
+                fine = False
+            if not fine or len(url) > 2000 or not url.isascii() or not url.isprintable() or " " in url:
+                raise ValueError("The address must be a link that starts with http:// or https://")
+            if same:
+                raise ValueError("This list is already there")
+            cfg["lists"].append({"url": url, "type": kind, "enabled": True, "groups": [cfg["groups"][0]]})
+        elif not same:
+            return False
+        elif action == "remove":
+            # En server helt uden lister ligner en ny og tom, og så ville nummer to holde op med at følge den
+            if len(same) == len(cfg["lists"]):
+                raise ValueError("The last list cannot be removed. Turn it off instead")
+            cfg.data["lists"] = [x for x in cfg["lists"] if list_key(x) != (url, kind)]
+        else:
+            for x in same:
+                x["enabled"] = action == "on"
+        save_config(server)
+    if server.loop and server.loop.is_running():
+        asyncio.run_coroutine_threadsafe(server.update(), server.loop)
+    return True
+
+
 def set_rules(server, rules):
     server.cfg.data["domains"] = rules
     save_config(server)
@@ -2183,6 +2226,8 @@ def make_web(server, password):
                 return remove_rule(server, body["domain"], body["action"], body["kind"])
             elif self.path == "/api/group":
                 return change_group(server, body["action"], body["name"], body.get("new", ""), body.get("copy", ""))
+            elif self.path == "/api/list":
+                return change_list(server, body["action"], body["url"], body["type"])
             elif self.path == "/api/member":
                 return change_member(server, body["kind"], body["id"], body["group"], bool(body["on"]))
             elif self.path == "/api/client/forget":

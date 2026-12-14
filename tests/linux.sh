@@ -139,6 +139,7 @@ class Cloudflare(http.server.BaseHTTPRequestHandler):
     def tell(self, path, **body):
         urllib.request.urlopen("http://$CHALL:8055/" + path, json.dumps(body).encode()).read()
     def do_GET(self):
+        if self.path == "/list.txt": self.send_response(200); self.end_headers(); return self.wfile.write(b"fra-siden.example\\n")
         if self.headers["Authorization"] != "Bearer rigtig": return self.answer(None, 403)
         self.answer([{"id": "z"}] if self.path == "/zones?name=example.test" else [])
     def do_POST(self):
@@ -174,6 +175,9 @@ check "Navnet sendes videre til https"   '^302 https://unhole.example.test/$' \
 wait_for "Nummer to henter selv listerne" 120 "ask @$T4 doubleclick.net A +short | grep -qx 0.0.0.0"
 check "Lokalt navn på nummer to"         "^$C4\$"               "$(ask @$T4 klient.lan A +short)"
 docker exec $CLI curl -fsS -u x:test -H 'X-Unhole: 1' -d '{"domain":"iana.org","action":"deny"}' "http://$T4:8080/api/domain" >/dev/null
+docker exec $CLI curl -fsS -u x:test -H 'X-Unhole: 1' -d '{"action":"add","url":"http://cf:8090/list.txt","type":"block"}' "http://$T4:8080/api/list" >/dev/null
+wait_for "Ny liste gælder på den første"  30 "ask @$S4 fra-siden.example A +short | grep -qx 0.0.0.0"
+wait_for "Ny liste gælder på nummer to"   60 "ask @$T4 fra-siden.example A +short | grep -qx 0.0.0.0"
 check "Ændring på nummer to gælder også den første" '^0\.0\.0\.0$' "$(ask @$S4 iana.org A +short)"
 
 start=$SECONDS

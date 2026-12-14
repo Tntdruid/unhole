@@ -108,6 +108,14 @@ Some devices always ask `8.8.8.8` or another DNS server. If you have an OPNsense
 [os-unhole](https://github.com/Tntdruid/os-unhole) sends their queries to unhole too. It removes its own rules if unhole
 stops answering.
 
+## Lists
+
+Add, turn off and remove lists on the **Lists** page. Paste a link to a hosts file or a plain list of domains. A new list
+applies to the first group until you click the other groups. The lists are downloaded every night. If a download fails, the
+last good version is used.
+
+If it says "no usable domains", the link probably points to a web page or a list of full URLs, not domains.
+
 ## Groups
 
 A device follows the rules and lists that share at least one group with it. New devices get the first group. A device with
@@ -152,8 +160,7 @@ Everything is in `data/config.json`. Restart after changing the file.
 
 ## What it cannot do
 
-Combined statistics for several servers, act as a DHCP server, add lists on the web page (they are in `config.json`), and
-Pi-hole's `;querytype=` rules.
+Combined statistics for several servers, act as a DHCP server, and Pi-hole's `;querytype=` rules.
 
 ## Tests
 

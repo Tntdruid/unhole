@@ -97,6 +97,14 @@ Nogle enheder spørger altid `8.8.8.8` eller en anden DNS-server. Har du en OPNs
 [os-unhole](https://github.com/Tntdruid/os-unhole) også deres opslag til unhole. Det fjerner selv sine regler, hvis
 unhole holder op med at svare.
 
+## Lister
+
+Tilføj, slå fra og fjern lister på siden **Lister**. Indsæt et link til en hosts-fil eller en ren liste med domæner. En ny
+liste gælder for den første gruppe, til du klikker på de andre. Listerne hentes hver nat. Går det galt, bruges den seneste
+gode udgave.
+
+Står der "ingen brugbare domæner", peger linket nok på en webside eller en liste med hele webadresser i stedet for domæner.
+
 ## Grupper
 
 En enhed følger de regler og lister, der har mindst én gruppe til fælles med den. Nye enheder får den første gruppe. En
@@ -141,7 +149,7 @@ Alt ligger i `data/config.json`. Genstart efter ændringer.
 
 ## Det kan den ikke
 
-Samlet statistik for flere servere, DHCP, tilføjelse af lister på websiden (de står i `config.json`) og Pi-holes `;querytype=`-regler.
+Samlet statistik for flere servere, DHCP og Pi-holes `;querytype=`-regler.
 
 ## Test
 

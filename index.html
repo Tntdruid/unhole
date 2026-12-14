@@ -123,7 +123,10 @@ nav a:hover { color:var(--ink) } nav a[aria-current] { color:var(--ink); font-we
 
 <div id="tab-lists" hidden>
 <section><div class="head"><h2>Lists</h2><button id="update">Download lists now</button></div>
-  <div class="scroll"><table class="stack"><thead><tr><th>List</th><th class="n">Domains</th><th>Applies to</th></tr></thead><tbody id="lists"></tbody></table></div></section>
+  <form id="addlist" class="filters"><input id="newlist" type="url" required placeholder="Link to a list, e.g. https://example.com/hosts.txt" aria-label="Link to a list">
+    <select id="newlisttype" aria-label="What the list does"><option value="block">Blocks domains</option><option value="allow">Allows domains</option></select><button>Add</button></form>
+  <p class="hint">A new list applies to the first group. Click a group to turn the list on or off for it.</p>
+  <div class="scroll"><table class="stack"><thead><tr><th>List</th><th class="n">Domains</th><th>Applies to</th><th></th></tr></thead><tbody id="lists"></tbody></table></div></section>
 </div>
 </main>
 <script>
@@ -215,6 +218,16 @@ const DA = {
   "No groups": "Ingen grupper",
   "No devices found": "Ingen enheder fundet",
   "No lists": "Ingen lister",
+  "Link to a list, e.g. https://example.com/hosts.txt": "Link til en liste, fx https://eksempel.dk/hosts.txt",
+  "Link to a list": "Link til en liste",
+  "What the list does": "Hvad listen gør",
+  "Blocks domains": "Blokerer domæner",
+  "Allows domains": "Tillader domæner",
+  "A new list applies to the first group. Click a group to turn the list on or off for it.": "En ny liste gælder for den første gruppe. Klik på en gruppe for at slå listen til eller fra for den.",
+  "Turn on": "Slå til",
+  "Turn off": "Slå fra",
+  "Remove the list {0}?": "Fjern listen {0}?",
+  "no usable domains": "ingen brugbare domæner",
   "No names found": "Ingen navne fundet",
   "No rules found": "Ingen regler fundet",
   "No queries found": "Ingen forespørgsler fundet",
@@ -260,6 +273,7 @@ const DA_SERVER = [
   ["(.+), using the old one", "$1, bruger den gamle"],
   ["new version was empty, using the old one", "ny udgave var tom, bruger den gamle"],
   ["the list is too big", "listen er for stor"],
+  ["the download was cut off", "hentningen blev afbrudt"],
   ["too many queries at once", "for mange samtidige forespørgsler"],
   ["(.+) - check the API key and its privileges", "$1 - tjek API-nøglen og dens rettigheder"],
   ["no names in the answer", "ingen navne i svaret"],
@@ -269,6 +283,9 @@ const DA_SERVER = [
   ["it follows another server itself", "den følger selv en anden server"],
   ["The main server does not answer: (.+)", "Hovedserveren svarer ikke: $1"],
   ["Invalid domain", "Ugyldigt domæne"],
+  ["The address must be a link that starts with http:// or https://", "Adressen skal være et link, der begynder med http:// eller https://"],
+  ["This list is already there", "Listen er der allerede"],
+  ["The last list cannot be removed\\. Turn it off instead", "Den sidste liste kan ikke fjernes. Slå den fra i stedet"],
   ["The rule is saved, but another rule allows (.+), and allowed always wins", "Reglen er gemt, men en anden regel tillader $1, og tilladt vinder altid"],
   ["The name must be 1-40 characters", "Navnet skal være på 1-40 tegn"],
   ["There is already a group called (.+)", "Der er allerede en gruppe, der hedder $1"],
@@ -365,6 +382,7 @@ const refresh = attempt(async () => {
     data.names_error ? t("cannot get names from OPNsense: {0}", server(data.names_error)) : "",
     data.cert_error ? t("cannot renew the certificate: {0}", server(data.cert_error)) : ""].filter(Boolean).join(" · ");
   $("pause").textContent = t(data.paused ? "Turn on again" : "Pause 5 min"); $("update").disabled = data.updating;
+  if (tab() === "lists" && shownLists !== data.updated) showLists();
   if (tab() !== "overview") return;
   const pct = data.total ? (data.blocked / data.total * 100).toLocaleString(LOCALE, {maximumFractionDigits:1}) : "0";
   $("tiles").replaceChildren(...[[num(data.total), t("queries")], [num(data.blocked), t("blocked ({0}%)", pct)], [num(data.clients.length), t("clients")],
@@ -421,11 +439,21 @@ function showDevices() {
         if (!confirm(t("Forget {0}? If the device returns, it gets the group {1}.", d.name, groups[0]))) return;
         await call("/api/client/forget", {id:d.id}); await loadGroups(); })}) : "")); }), "No devices found", 3);
 }
+const changeList = (action, l) => attempt(async () => {
+  if (action === "remove" && !confirm(t("Remove the list {0}?", l.url))) return;
+  await call("/api/list", {action, url:l.url, type:l.type}); await loadGroups(); setTimeout(refresh, 500); });
+let shownLists;
 function showLists() {
+  shownLists = data?.updated;
   fill("lists", lists.map(l => { const got = data?.lists.find(x => x.url === l.url && (x.type || l.type) === l.type);
-    return row(el("td", {className:"name"}, l.url, el("small", {textContent:(l.type === "allow" ? t("Allowed") + " · " : "") + (l.enabled ? server(got?.status || "") || t("not downloaded yet") : t("off"))})),
-      el("td", {className:"n", textContent:got ? num(got.domains) : "–"}), el("td", {className:"groups"}, chips("list", {url:l.url, type:l.type}, l))); }), "No lists", 3);
+    return row(el("td", {className:"name"}, l.url, el("small", {textContent:(l.type === "allow" ? t("Allowed") + " · " : "") + (l.enabled ? server(got?.status || "") || t("not downloaded yet") : t("off"))}),
+        l.enabled && got && !got.domains ? el("small", {className:"warn", textContent:t("no usable domains")}) : ""),
+      el("td", {className:"n", textContent:got ? num(got.domains) : "–"}), el("td", {className:"groups"}, chips("list", {url:l.url, type:l.type}, l)),
+      el("td", {className:"n"}, el("button", {textContent:t(l.enabled ? "Turn off" : "Turn on"), ariaLabel:t(l.enabled ? "Turn off" : "Turn on") + " " + l.url, onclick:changeList(l.enabled ? "off" : "on", l)}), " ",
+        el("button", {textContent:t("Remove"), ariaLabel:t("Remove") + " " + l.url, onclick:changeList("remove", l)}))); }), "No lists", 4);
 }
+$("addlist").onsubmit = ev => { ev.preventDefault(); attempt(async () => {
+  await call("/api/list", {action:"add", url:$("newlist").value, type:$("newlisttype").value}); $("newlist").value = ""; await loadGroups(); setTimeout(refresh, 500); })(); };
 $("devicesearch").oninput = showDevices;
 $("addgroup").onsubmit = ev => { ev.preventDefault(); attempt(async () => {
   await call("/api/group", {action:"add", name:$("newgroup").value, copy:$("copygroup").value}); $("newgroup").value = ""; await loadRules(); })(); };
