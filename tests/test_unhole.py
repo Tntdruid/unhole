@@ -349,6 +349,34 @@ class NeighbourTests(unittest.TestCase):
         await n.learn("2001:db8::6")
         await n.learn("2a00::1")
         self.assertEqual(len(probes), 2, "ukendte prøves højst én gang i minuttet, fremmede net slet ikke")
+        # Svarer enheden først bagefter, må der ikke gå et minut, før den kendes
+        state["neigh"] = "2001:db8::6 dev e lladdr %s REACHABLE" % TV
+        n.last -= 2
+        await n.learn("2001:db8::6")
+        self.assertEqual((n.mac("2001:db8::6"), len(probes)), (TV, 2))
+        await n.learn("2001:db8::4")
+        self.assertEqual(len(probes), 2, "egen adresse har ingen nabo at spørge")
+
+    def test_address_is_remembered_after_restart(self):
+        n = unhole.Neighbours()
+        n.known = {"2001:db8::5": PC, "2001:db8::6": PC}
+        n.table = {"2001:db8::6": TV}
+        self.assertEqual((n.mac("2001:db8::5"), n.mac("2001:db8::6")), (PC, TV), "det, Linux ser nu, vinder")
+
+    def test_stray_addresses_join_their_device(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        stats, now = unhole.Stats(os.path.join(tmp.name, "stats.db"), 7), time.time()
+        for client, ip, ago in ((PC, "fd00::1", 50), ("fd00::1", "fd00::1", 9), ("fd00::2", "fd00::2", 8), ("fd00::3", "fd00::3", 7),
+                                (TV, "10.0.0.2", 6)):
+            stats.add(now - ago, client, ip, "a.example", 1, "ok", "", 1.0)
+        stats.stop()
+        stats.merge({"fd00::1": PC, "fd00::2": TV, "10.0.0.2": TV})
+        self.assertEqual({k: sorted(v) for k, v in stats.devices().items()},
+                         {PC: ["fd00::1"], TV: ["10.0.0.2", "fd00::2"], "fd00::3": ["fd00::3"]})
+        self.assertEqual({c["client"]: c["total"] for c in stats.summary(24, lambda client, ips: client)["clients"]},
+                         {PC: 2, TV: 2, "fd00::3": 1})
+        self.assertEqual(stats.known(), {"fd00::1": PC, "fd00::2": TV})
 
 
 class ServerTests(Base):

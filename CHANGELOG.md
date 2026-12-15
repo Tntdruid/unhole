@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7 (2026-12-15)
+
+- Fixed: a new IPv6 address could be shown as its own device without a name for up to a minute, and get the rules of the
+  first group. Addresses that were already saved that way are moved to the right device.
+- IPv6 addresses are remembered after a restart.
+
 ## 0.6 (2026-12-14)
 
 - The web page warns when a firewall, router or internet provider redirects DNS, or when the root servers do not answer.

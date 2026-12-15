@@ -1143,8 +1143,9 @@ class Neighbours:
     """Kobler IP-adresser til MAC-adresser, så en enhed med mange IPv6-adresser er én klient."""
 
     def __init__(self):
-        self.table = {}
-        self.networks = []
+        self.table = {}         # set af Linux, siden vi startede
+        self.known = {}         # fra før genstarten, til vi har set adressen igen
+        self.networks, self.own = [], set()
         self.last = -1e9
         self.job = None
         self.learning, self.tried = {}, {}
@@ -1197,8 +1198,9 @@ class Neighbours:
     async def _refresh(self):
         try:
             loop = asyncio.get_running_loop()
-            networks = self.parse_networks(await loop.run_in_executor(None, self.read_networks))
-            self.networks = networks or self.networks
+            text = await loop.run_in_executor(None, self.read_networks)
+            networks, own = self.parse_networks(text), {clean_ip(ip) for ip in re.findall(r"\binet6? ([^\s/]+)", text)}
+            self.networks, self.own = networks or self.networks, own or self.own
             self.table.update(self.parse(await loop.run_in_executor(None, self.read)))
             while len(self.table) > 20000:
                 self.table.pop(next(iter(self.table)))
@@ -1211,7 +1213,12 @@ class Neighbours:
         Linux kender den først, når vi selv har sendt noget til adressen. Uden det ville en enhed, der lige har
         skiftet IPv6-adresse, ligne en ny klient og få de forkerte grupper.
         """
-        if ip in self.table or time.monotonic() - self.tried.get(ip, -1e9) < 60:
+        if ip in self.table or ip in self.own:
+            return
+        if time.monotonic() - self.tried.get(ip, -1e9) < 60:
+            # Lykkedes det ikke før, kender Linux den ofte et øjeblik efter, når svaret er sendt
+            if self.on_link(ip):
+                await self.refresh(1)
             return
         job = self.learning.get(ip)
         if job is None:
@@ -1223,7 +1230,7 @@ class Neighbours:
     async def _learn(self, ip, scope):
         try:
             await self.refresh(1)
-            if ip in self.table or not self.on_link(ip):
+            if ip in self.table or ip in self.own or not self.on_link(ip):
                 return
             self.probe(ip, scope)
             for delay in (0.01, 0.05, 0.2):
@@ -1249,11 +1256,11 @@ class Neighbours:
             pass
 
     def mac(self, ip):
-        return self.table.get(ip)
+        return self.table.get(ip) or self.known.get(ip)
 
     def name(self, ip, reverse):
         """Navnet på enheden, også når navnet kun er kendt for en af dens andre adresser."""
-        mac = self.table.get(ip)
+        mac = self.mac(ip)
         if not mac:
             return None
         return next((reverse[other] for other, m in list(self.table.items()) if m == mac and other in reverse), None)
@@ -1347,6 +1354,30 @@ class Stats:
             db.close()
         return {"total": total, "blocked": blocked or 0, "errors": errors or 0, "ms": ms, "step": step,
                 "series": series, "clients": clients, "top": top["ok"], "top_blocked": top["blocked"]}
+
+    def known(self):
+        """IPv6-adresser og den MAC-adresse, de sidst hørte til. IPv4-adresser kan være givet videre til en anden."""
+        db = self.connect()
+        try:
+            return dict(db.execute("SELECT ip, client FROM seen WHERE client<>ip AND ip LIKE '%:%' ORDER BY ts"))
+        finally:
+            db.close()
+
+    def merge(self, macs):
+        """Adresser, der stod som deres egen klient, flyttes til enheden, når vi finder ud af, hvem de hører til."""
+        db = self.connect()
+        try:
+            for (ip,) in db.execute("SELECT client FROM seen WHERE client=ip").fetchall():
+                if ip in macs:
+                    with db:
+                        db.execute("UPDATE queries SET client=? WHERE client=?", (macs[ip], ip))
+                        db.execute("INSERT INTO seen SELECT ?, ip, ts FROM seen WHERE client=? "
+                                   "ON CONFLICT(client, ip) DO UPDATE SET ts=max(ts, excluded.ts)", (macs[ip], ip))
+                        db.execute("DELETE FROM seen WHERE client=?", (ip,))
+        except sqlite3.Error as e:
+            log.error("Statistics: %s", e)
+        finally:
+            db.close()
 
     def devices(self):
         """Enheder set for nylig, og deres adresser med den nyeste først."""
@@ -1637,6 +1668,7 @@ class Server:
     def __init__(self, cfg, stats, upstream, neighbours=None):
         self.cfg, self.stats, self.upstream = cfg, stats, upstream
         self.neighbours = neighbours or Neighbours()
+        self.neighbours.known = stats.known()
         self.unbound = None
         self.paused_until = 0.0
         self.updating = False
@@ -1674,10 +1706,10 @@ class Server:
                 return reverse[ip]
         return self.policy.mac_names.get(client) or (ips[0] if ips else client)
 
-    def may_ask(self, ip, mac):
+    def may_ask(self, ip):
         """Svar kun eget netværk, så serveren ikke kan misbruges udefra."""
         addr = ipaddress.ip_address(ip)
-        return bool(mac) or addr.is_private or addr.is_loopback or self.neighbours.on_link(ip) or any(
+        return ip in self.neighbours.table or addr.is_private or addr.is_loopback or self.neighbours.on_link(ip) or any(
             addr.version == n.version and addr in n for n in self.allow_from)
 
     async def answer(self, buf, ip, tcp, scope=0):
@@ -1686,10 +1718,10 @@ class Server:
         ip = clean_ip(ip)
         if len(buf) < 12 or buf[2] & 0x80:
             return None
-        if self.neighbours.mac(ip) is None and not ipaddress.ip_address(ip).is_loopback:
+        if ip not in self.neighbours.table and not ipaddress.ip_address(ip).is_loopback:
             await self.neighbours.learn(ip, scope)
         mac = self.neighbours.mac(ip)
-        if not self.may_ask(ip, mac):
+        if not self.may_ask(ip):
             return None
         if buf[2] & 0x78:
             return error_reply(buf, NOTIMP)
@@ -1800,6 +1832,7 @@ class Server:
     async def housekeeping(self):
         while True:
             await self.neighbours.refresh(30)
+            await self.loop.run_in_executor(None, self.stats.merge, dict(self.neighbours.table))
             now = datetime.datetime.now()
             age = time.time() - self.gravity.info["time"]
             # Missede vi natten, hentes listerne ved først givne lejlighed. Efter en fejl ventes en time
