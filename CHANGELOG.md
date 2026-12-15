@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8 (2026-12-15)
+
+- New page: Unbound. It shows if Unbound runs, how much is answered from the cache, how long lookups take, and what the
+  answers were.
+
 ## 0.7 (2026-12-15)
 
 - Fixed: a new IPv6 address could be shown as its own device without a name for up to a minute, and get the rules of the

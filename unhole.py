@@ -1501,6 +1501,9 @@ class Upstream(asyncio.DatagramProtocol):
 class Unbound:
     """Starter Unbound og genstarter den, hvis den stopper."""
 
+    SOCKET = "/run/unhole-unbound.sock"     # den samme som i unbound.conf
+    STEPS = (16, 33, 66, 131, 262, 524, 1049)   # ms. Unbound tæller i potenser af 2
+
     def __init__(self, conf):
         self.conf, self.restarts, self.proc, self.since = conf, 0, None, 0
         self.planned = False
@@ -1527,6 +1530,48 @@ class Unbound:
                 delay = 0.1
             await asyncio.sleep(delay)
             delay = min(delay * 4, 30)
+
+    def control(self, command):
+        """Spørg Unbound på samme måde som unbound-control."""
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(3)
+            s.connect(self.SOCKET)
+            s.sendall(b"UBCT1 %s\n" % command.encode())
+            with s.makefile(encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        if not text or text.startswith("error"):
+            raise OSError(text.strip() or "empty answer")
+        return text
+
+    def overview(self):
+        """Tal siden Unbound sidst startede. stats_noreset læser dem uden at nulstille."""
+        out = {"running": bool(self.proc), "restarts": self.restarts, "error": ""}
+        try:
+            version = re.search(r"^version: (\S+)", self.control("status"), re.M)
+            raw = dict(line.split("=", 1) for line in self.control("stats_noreset").splitlines() if "=" in line)
+            n = {k: float(v) for k, v in raw.items()}
+        except (OSError, ValueError) as e:
+            log.warning("Could not get statistics from Unbound: %s", e)
+            out["error"] = "Unbound does not give its statistics right now"
+            return out
+        get = lambda key: round(n.get(key, 0))
+        times = [0] * (len(self.STEPS) + 1)
+        for key, count in n.items():
+            if key.startswith("histogram."):
+                seconds, micro = key.split(".to.")[1].split(".")
+                upper = int(seconds) * 1000 + int(micro) / 1000
+                times[sum(upper > step + 1 for step in self.STEPS)] += round(count)
+        nodata = get("num.answer.rcode.nodata")
+        out.update(
+            version=version[1] if version else "", uptime=get("time.up"), queries=get("total.num.queries"),
+            cached=get("total.num.cachehits"), prefetch=get("total.num.prefetch"), expired=get("total.num.expired"),
+            waiting=get("total.requestlist.current.all"), average=n.get("total.recursion.time.avg", 0) * 1000,
+            median=n.get("total.recursion.time.median", 0) * 1000, steps=self.STEPS, times=times,
+            answers={"ok": get("num.answer.rcode.NOERROR") - nodata, "nodata": nodata, "nxdomain": get("num.answer.rcode.NXDOMAIN"),
+                     "servfail": get("num.answer.rcode.SERVFAIL"), "secure": get("num.answer.secure"), "bogus": get("num.answer.bogus")},
+            names=get("msg.cache.count"), records=get("rrset.cache.count"),
+            memory=get("mem.cache.message") + get("mem.cache.rrset"))
+        return out
 
     def restart(self):
         if self.proc:
@@ -2275,6 +2320,8 @@ def make_web(server, password):
                 self.send(200, data)
             elif url.path == "/api/queries":
                 self.send(200, server.stats.recent(server.name_of, args.get("search", "")[:100], args.get("status", "")))
+            elif url.path == "/api/unbound" and server.unbound:
+                self.send(200, server.unbound.overview())
             elif url.path == "/api/groups":
                 self.send(200, group_overview(server))
             elif url.path == "/api/records":

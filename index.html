@@ -48,6 +48,7 @@ nav a:hover { color:var(--ink) } nav a[aria-current] { color:var(--ink); font-we
 .chips button { white-space:nowrap } .warn { color:var(--blocked) } .tools { display:flex; gap:4px; margin-top:4px }
 @media (max-width:640px) { nav { gap:0; justify-content:space-between } nav a { padding:8px 3px; font-size:14px } .stack thead { display:none } .stack tr { display:flex; flex-wrap:wrap; border-bottom:1px solid var(--grid); padding:4px 0 }
   .stack td { border:0; padding:4px 10px 4px 0 } .stack td.name { flex:1 1 50% } .stack td.groups { flex:1 0 100%; order:9 } }
+td.step { width:1% } td.wide { width:100% } td.wide .bar { height:12px; margin-top:5px }
 #error { color:var(--blocked) } [hidden] { display:none !important }
 </style>
 </head>
@@ -58,7 +59,7 @@ nav a:hover { color:var(--ink) } nav a[aria-current] { color:var(--ink); font-we
   <button id="lang"></button>
   <button id="pause">Pause 5 min</button>
 </header>
-<nav aria-label="Pages"><a href="#/overview">Overview</a><a href="#/queries">Queries</a><a href="#/rules">Rules</a><a href="#/groups">Groups</a><a href="#/names">Names</a><a href="#/lists">Lists</a></nav>
+<nav aria-label="Pages"><a href="#/overview">Overview</a><a href="#/queries">Queries</a><a href="#/rules">Rules</a><a href="#/groups">Groups</a><a href="#/names">Names</a><a href="#/lists">Lists</a><a href="#/unbound">Unbound</a></nav>
 <p id="alarm" role="alert" class="warn" hidden></p>
 <p id="error" role="alert" hidden></p>
 
@@ -128,6 +129,21 @@ nav a:hover { color:var(--ink) } nav a[aria-current] { color:var(--ink); font-we
     <select id="newlisttype" aria-label="What the list does"><option value="block">Blocks domains</option><option value="allow">Allows domains</option></select><button>Add</button></form>
   <p class="hint">A new list applies to the first group. Click a group to turn the list on or off for it.</p>
   <div class="scroll"><table class="stack"><thead><tr><th>List</th><th class="n">Domains</th><th>Applies to</th><th></th></tr></thead><tbody id="lists"></tbody></table></div></section>
+</div>
+
+<div id="tab-unbound" hidden>
+<p id="unbounderror" role="status" class="warn" hidden></p>
+<section><div class="tiles" id="unboundtiles"></div></section>
+<div id="unboundnumbers">
+<section><h2>Time to look up new names</h2>
+  <p class="hint">Only names that were not in the cache. Unbound asks the name servers on the internet for them.</p>
+  <table><tbody id="unboundtimes"></tbody></table></section>
+<div class="two">
+  <section><h2>Answers</h2><table><tbody id="unboundanswers"></tbody></table></section>
+  <section><h2>Cache</h2><table><tbody id="unboundcache"></tbody></table></section>
+</div>
+</div>
+<p class="hint">Unbound looks up the names that unhole does not block. The numbers are for this server and start from zero when Unbound starts.</p>
 </div>
 </main>
 <script>
@@ -261,13 +277,45 @@ const DA = {
   "Remove the rule for {0}": "Fjern reglen for {0}",
   "Showing the newest {0} of {1} rules. Search to find the rest.": "Viser de nyeste {0} af {1} regler. Søg for at finde resten.",
   "Rules: {0}": "Regler: {0}",
-  "{0} times since {1}": "{0} gange siden {1}"
+  "{0} times since {1}": "{0} gange siden {1}",
+  "Time to look up new names": "Tid om at slå nye navne op",
+  "Only names that were not in the cache. Unbound asks the name servers on the internet for them.": "Kun navne, der ikke var i cachen. Dem spørger Unbound navneserverne på internettet om.",
+  "Answers": "Svar",
+  "Cache": "Cache",
+  "Unbound looks up the names that unhole does not block. The numbers are for this server and start from zero when Unbound starts.": "Unbound slår de navne op, som unhole ikke blokerer. Tallene gælder for denne server og begynder forfra, når Unbound starter.",
+  "Running": "Kører",
+  "Stopped": "Stoppet",
+  "version {0}": "version {0}",
+  "time since start": "tid siden start",
+  "{0} d {1} h": "{0} d {1} t",
+  "{0} h {1} min": "{0} t {1} min",
+  "{0} min": "{0} min",
+  "answered from the cache": "besvaret fra cachen",
+  "typical lookup time": "typisk opslagstid",
+  "average lookup time": "opslagstid i snit",
+  "restarts after errors": "genstarter efter fejl",
+  "Under {0} ms": "Under {0} ms",
+  "{0}–{1} ms": "{0}–{1} ms",
+  "Over 1 second": "Over 1 sekund",
+  "Found": "Fundet",
+  "The name exists, but not with that type": "Navnet findes, men ikke med den type",
+  "The name does not exist": "Navnet findes ikke",
+  "Failed": "Mislykket",
+  "Signature checked with DNSSEC": "Signatur kontrolleret med DNSSEC",
+  "Rejected by DNSSEC": "Afvist af DNSSEC",
+  "Saved answers": "Gemte svar",
+  "Saved records": "Gemte poster",
+  "Memory used": "Brugt hukommelse",
+  "Refreshed before they expired": "Fornyet, før de udløb",
+  "Old answers used": "Gamle svar brugt",
+  "Being looked up now": "Slås op lige nu"
 };
 // Beskeder fra serveren er altid på engelsk. Venstre side er et regulært udtryk for hele beskeden
 const DA_SERVER = [
   ["no answer from Unbound", "intet svar fra Unbound"],
   ["Another DNS server answers instead of the root servers, so names cannot be looked up. A firewall, the router or the internet provider redirects DNS. Make an exception for this machine", "En anden DNS-server svarer i stedet for rodserverne, så navne kan ikke slås op. En firewall, routeren eller internetudbyderen omdirigerer DNS. Lav en undtagelse for denne maskine"],
   ["The root servers do not answer, so names cannot be looked up. The internet is down, or something blocks DNS on port 53 for this machine", "Rodserverne svarer ikke, så navne kan ikke slås op. Internettet er nede, eller noget spærrer for DNS på port 53 for denne maskine"],
+  ["Unbound does not give its statistics right now", "Unbound giver ikke sin statistik lige nu"],
   ["list", "liste"],
   ["domain", "domæne"],
   ["rule: (.+)", "regel: $1"],
@@ -388,6 +436,7 @@ const refresh = attempt(async () => {
   $("alarm").hidden = !data.dns_error; $("alarm").textContent = server(data.dns_error || "");
   $("pause").textContent = t(data.paused ? "Turn on again" : "Pause 5 min"); $("update").disabled = data.updating;
   if (tab() === "lists" && shownLists !== data.updated) showLists();
+  if (tab() === "unbound") await showUnbound();
   if (tab() !== "overview") return;
   const pct = data.total ? (data.blocked / data.total * 100).toLocaleString(LOCALE, {maximumFractionDigits:1}) : "0";
   $("tiles").replaceChildren(...[[num(data.total), t("queries")], [num(data.blocked), t("blocked ({0}%)", pct)], [num(data.clients.length), t("clients")],
@@ -401,6 +450,32 @@ const refresh = attempt(async () => {
   for (const [id, list, s] of [["top", data.top, "ok"], ["topblocked", data.top_blocked, "blocked"]])
     fill(id, list.map(d => row(el("td", {className:"name", textContent:d.name}), el("td", {className:"n", textContent:num(d.total)}), el("td", {className:"n"}, ruleButton(d.name, s)))), "Nothing yet", 3);
 });
+
+function age(s) {
+  const min = Math.floor(s / 60), h = Math.floor(min / 60);
+  return h >= 24 ? t("{0} d {1} h", Math.floor(h / 24), h % 24) : h ? t("{0} h {1} min", h, min % 60) : t("{0} min", min);
+}
+async function showUnbound() {
+  const u = await call("/api/unbound"), ms = v => num(Math.round(v)) + " ms";
+  const pct = (v, all) => (all ? v / all * 100 : 0).toLocaleString(LOCALE, {maximumFractionDigits:1}) + (DANISH ? " %" : "%");
+  $("unbounderror").hidden = !u.error; $("unbounderror").textContent = server(u.error); $("unboundnumbers").hidden = !!u.error;
+  const tiles = [[u.running ? t("Running") : t("Stopped"), u.version ? t("version {0}", u.version) : "Unbound"]];
+  if (!u.error) tiles.push([age(u.uptime), t("time since start")], [num(u.queries), t("queries")], [pct(u.cached, u.queries), t("answered from the cache")],
+    [ms(u.median), t("typical lookup time")], [ms(u.average), t("average lookup time")]);
+  tiles.push([num(u.restarts), t("restarts after errors")]);
+  $("unboundtiles").replaceChildren(...tiles.map(([v, text]) => el("div", {}, el("b", {textContent:v}), text)));
+  if (u.error) return;
+  const all = u.times.reduce((a, b) => a + b, 0), most = Math.max(1, ...u.times), last = u.steps.length;
+  fill("unboundtimes", u.times.map((n, i) => { const bar = el("div", {className:"bar", hidden:!n}); bar.style.width = n / most * 100 + "%";
+    return row(el("td", {className:"n step", textContent:i === last ? t("Over 1 second") : i ? t("{0}–{1} ms", u.steps[i - 1], num(i === last - 1 ? 1000 : u.steps[i])) : t("Under {0} ms", u.steps[0])}),
+      el("td", {className:"wide"}, bar), el("td", {className:"n", textContent:num(n)}), el("td", {className:"n", textContent:pct(n, all)})); }));
+  const lines = (id, list) => fill(id, list.map(([text, v]) => row(el("td", {textContent:text}), el("td", {className:"n", textContent:v}))));
+  const a = u.answers;
+  lines("unboundanswers", [[t("Found"), num(a.ok)], [t("The name exists, but not with that type"), num(a.nodata)], [t("The name does not exist"), num(a.nxdomain)],
+    [t("Failed"), num(a.servfail)], [t("Signature checked with DNSSEC"), num(a.secure)], [t("Rejected by DNSSEC"), num(a.bogus)]]);
+  lines("unboundcache", [[t("Saved answers"), num(u.names)], [t("Saved records"), num(u.records)], [t("Memory used"), (u.memory / 1048576).toLocaleString(LOCALE, {maximumFractionDigits:1}) + " MB"],
+    [t("Refreshed before they expired"), num(u.prefetch)], [t("Old answers used"), num(u.expired)], [t("Being looked up now"), num(u.waiting)]]);
+}
 
 let groups = [], devices = [], lists = [];
 // Et klik på en gruppe slår den til eller fra med det samme
@@ -521,7 +596,7 @@ $("update").onclick = attempt(async () => { await call("/api/update", {}); setTi
 const tabs = [...document.querySelectorAll("nav a")], tab = () => (tabs.find(a => a.hash === location.hash) || tabs[0]).hash.slice(2);
 function openTab() {
   for (const a of tabs) { const on = a.hash.slice(2) === tab(); $("tab-" + a.hash.slice(2)).hidden = !on; on ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"); }
-  if (tab() === "queries") queries(); else if (tab() === "overview") refresh(); else if (tab() === "names") attempt(loadRecords)(); else attempt(async () => { data ??= await call("/api/summary"); await loadRules(); })();
+  if (tab() === "queries") queries(); else if (tab() === "overview" || tab() === "unbound") refresh(); else if (tab() === "names") attempt(loadRecords)(); else attempt(async () => { data ??= await call("/api/summary"); await loadRules(); })();
 }
 addEventListener("hashchange", openTab);
 addEventListener("resize", () => data && tab() === "overview" && chart());

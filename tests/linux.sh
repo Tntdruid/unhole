@@ -88,6 +88,10 @@ check "Alle adresser er én klient"       '^1 klient\.lan [4-9]$' \
 jq -r '.clients[] | "      \(.client) \(.name): \(.ips | join(", "))"' <<<"$summary"
 check "Unbound kører"                    '^true 0$'             "$(jq -r '"\(.unbound.running) \(.unbound.restarts)"' <<<"$summary")"
 
+unbound=$(api unbound)
+check "Unbounds egen statistik"          '^ [0-9]+\.[0-9.]+ true true true true$' \
+    "$(jq -r '"\(.error) \(.version) \(.queries > 5) \(.answers.ok > 0) \(.memory > 0) \((.times | add) > 0)"' <<<"$unbound")"
+
 wait_for "Listerne hentes af sig selv" 120 "api summary | jq -e '.gravity > 10000'"
 check "Domæne fra listen er blokeret"    '^0\.0\.0\.0$'         "$(ask @$S4 doubleclick.net A +short)"
 
@@ -96,6 +100,7 @@ docker exec $SRV pkill -9 unbound
 check "Opslag lige efter Unbound dør"    '^[0-9.]+$'            "$(ask @$S4 ietf.org A +short +time=5 +tries=3)"
 sleep 3
 check "Unbound er genstartet"            '^true 1$'             "$(api summary | jq -r '"\(.unbound.running) \(.unbound.restarts)"')"
+check "Statistik efter genstart"         '^true 1 $'            "$(api unbound | jq -r '"\(.running) \(.restarts) \(.error)"')"
 wait_for "Healthcheck er grøn" 90 "docker inspect -f '{{.State.Health.Status}}' $SRV | grep -qx healthy"
 
 echo "      Hukommelse: $(docker stats --no-stream --format '{{.MemUsage}}' $SRV)"

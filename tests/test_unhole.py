@@ -1256,6 +1256,91 @@ class RootCheckTests(unittest.TestCase):
         job.cancel()
 
 
+class UnboundStatistics(unittest.TestCase):
+    STATS = """thread0.num.queries=60
+total.num.queries=100
+total.num.cachehits=75
+total.num.prefetch=4
+total.num.expired=2
+total.requestlist.current.all=1
+total.recursion.time.avg=0.080500
+total.recursion.time.median=0.0312
+time.up=3725.123456
+mem.cache.rrset=1048576
+mem.cache.message=524288
+histogram.000000.000000.to.000000.000001=1
+histogram.000000.008192.to.000000.016384=9
+histogram.000000.016384.to.000000.032768=5
+histogram.000000.262144.to.000000.524288=3
+histogram.000000.524288.to.000001.000000=4
+histogram.000001.000000.to.000002.000000=2
+histogram.000016.000000.to.000032.000000=1
+num.answer.rcode.NOERROR=80
+num.answer.rcode.NXDOMAIN=15
+num.answer.rcode.SERVFAIL=5
+num.answer.rcode.nodata=20
+num.answer.secure=12
+msg.cache.count=300
+rrset.cache.count=900
+"""
+
+    def unbound(self, stats):
+        u, asked = unhole.Unbound("x"), []
+        u.control = lambda command: asked.append(command) or {"status": "version: 1.24.2\nverbosity: 1\n", "stats_noreset": stats}[command]
+        return u, asked
+
+    def test_numbers(self):
+        u, asked = self.unbound(self.STATS)
+        got = u.overview()
+        self.assertEqual(asked, ["status", "stats_noreset"], "må ikke nulstille tallene")
+        self.assertEqual((got["version"], got["uptime"], got["queries"], got["cached"], got["memory"], got["error"]),
+                         ("1.24.2", 3725, 100, 75, 1572864, ""))
+        self.assertEqual((got["average"], got["median"]), (80.5, 31.2))
+        self.assertEqual(got["times"], [10, 5, 0, 0, 0, 3, 4, 3])
+        self.assertEqual(got["answers"], {"ok": 60, "nodata": 20, "nxdomain": 15, "servfail": 5, "secure": 12, "bogus": 0})
+
+    def test_no_answer(self):
+        """Siden skal kunne vises, også mens Unbound starter."""
+        u, _ = self.unbound("noget vrøvl=ja")
+        self.assertIn("statistics", u.overview()["error"])
+
+        def gone(command):
+            raise ConnectionRefusedError(command)
+        u.control = gone
+        got = u.overview()
+        self.assertEqual((got["running"], got["restarts"]), (False, 0))
+        with open(os.path.join(ROOT, "index.html"), encoding="utf-8") as f:
+            self.assertIn('["%s"' % got["error"], f.read())
+
+    def test_same_socket_in_both_files(self):
+        with open(os.path.join(ROOT, "unbound.conf"), encoding="utf-8") as f:
+            self.assertIn("control-interface: %s\n" % unhole.Unbound.SOCKET, f.read())
+
+    @unittest.skipUnless(hasattr(socket, "AF_UNIX"), "kun Linux")
+    def test_socket(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        s, asked, answers = socket.socket(socket.AF_UNIX), [], [b"version: 1\n", b"error unknown command\n", b""]
+        self.addCleanup(s.close)
+        u = unhole.Unbound("x")
+        u.SOCKET = os.path.join(tmp.name, "u.sock")
+        s.bind(u.SOCKET)
+        s.listen()
+
+        def run():
+            for answer in answers:
+                c, _ = s.accept()
+                asked.append(c.recv(100))
+                c.sendall(answer)
+                c.close()
+        threading.Thread(target=run, daemon=True).start()
+        self.assertEqual(u.control("status"), "version: 1\n")
+        for _ in range(2):
+            with self.assertRaises(OSError):
+                u.control("x")
+        self.assertEqual(asked[0], b"UBCT1 status\n")
+
+
 class HomeAssistant(Base):
     def options(self, **options):
         with open(os.path.join(self.tmp.name, "options.json"), "w", encoding="utf-8") as f:
@@ -1376,7 +1461,7 @@ class Danish(unittest.TestCase):
         used = set(re.findall(r'\bt\("([^"]+)"', script)) | set(re.findall(r'(?:\?|:) "([A-Z][a-z][^"]*)"(?=[^"]*\))', script))
         html = self.page.split("<main>")[1].split("<script>")[0] if "<main>" in self.page else self.page.split("<header>")[1].split("<script>")[0]
         used |= {x.strip() for x in re.findall(r">([^<>]*[A-Za-z][^<>]*)<", html)} | set(re.findall(r'(?:placeholder|aria-label)="([^"]+)"', html))
-        self.assertEqual(sorted(used - set(self.words) - {"unhole", "Status", "Pause 5 min", "Regex", "Alias"}), [])
+        self.assertEqual(sorted(used - set(self.words) - {"unhole", "Status", "Pause 5 min", "Regex", "Alias", "Unbound"}), [])
         for en, da in self.words.items():
             self.assertEqual(sorted(re.findall(r"\{\d\}", en)), sorted(re.findall(r"\{\d\}", da)), en)
 
