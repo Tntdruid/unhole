@@ -119,8 +119,39 @@ Some devices always ask `8.8.8.8` or another DNS server. If you have an OPNsense
 [os-unhole](https://github.com/Tntdruid/os-unhole) sends their queries to unhole too. It removes its own rules if unhole
 stops answering.
 
+Browsers and apps can also hide their queries in normal web traffic (DNS over HTTPS). Press **Block encrypted DNS** on the
+**Lists** page to add [HaGeZi's list](https://github.com/hagezi/dns-blocklists) of such servers. It does not stop an app that
+connects straight to an IP address, and a phone set to a fixed private DNS server cannot look anything up until you turn
+that off.
+
 unhole must be able to reach the root servers itself. If a firewall or the internet provider redirects its DNS, the web page
 shows a warning, and the machine needs an exception.
+
+## New devices
+
+The **Devices** page shows devices that asked for a name for the first time within the last 30 days. Phones can use a random
+address on each network, so a phone you know may appear as new. Devices on a VPN or behind another router are not shown.
+
+unhole can send a message when there is a new one. In Home Assistant, make this automation and change the end of
+`webhook_id` to something nobody can guess:
+
+```yaml
+alias: New device on the network
+triggers:
+  - trigger: webhook
+    webhook_id: unhole-something-long
+    allowed_methods: [POST]
+    local_only: true
+actions:
+  - action: notify.notify
+    data:
+      title: New device on the network
+      message: "{{ trigger.json.message }}"
+```
+
+Then write `http://<Home Assistant>:8123/api/webhook/unhole-something-long` on the **Devices** page. A test is sent when you
+save. Home Assistant also says yes to an address it does not know, so check that the message arrives. On a new installation
+there are no messages for the first day, while unhole learns what you have.
 
 ## Lists
 
@@ -169,6 +200,7 @@ Everything is in `data/config.json`. Restart after changing the file.
 | `groups` | Names. The first one applies to clients that are not listed |
 | `clients` | MAC address, IP or network → groups |
 | `names` | MAC address, IP or network → your own name on the web page |
+| `notify` | Webhook that is told about new devices |
 | `hosts`, `cnames` | Local names as in Pi-hole: `"192.168.1.19 pc.lan pc"` and `"web.lan,pc.lan"` |
 | `opnsense` | `url`, `domain`, `leases` (include dynamic leases) and `ca_cert` |
 | `https_port`, `cert` | Port and names for HTTPS. Use `--setup-cert` to change the names |

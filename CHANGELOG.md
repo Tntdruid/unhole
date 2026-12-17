@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9 (2026-12-17)
+
+- New page: Devices. It shows devices that are new on the network within the last 30 days.
+- unhole can tell Home Assistant about a new device through a webhook, so you get a message on your phone. With two servers
+  you get one message.
+- A button on the Lists page blocks encrypted DNS, so browsers and apps cannot bypass unhole with DNS over HTTPS.
+- Two servers must both have this version before they sync again.
+
 ## 0.8 (2026-12-15)
 
 - New page: Unbound. It shows if Unbound runs, how much is answered from the cache, how long lookups take, and what the

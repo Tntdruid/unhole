@@ -66,6 +66,7 @@ DEFAULTS = {
     "names": {},
     "hosts": [],
     "cnames": [],
+    "notify": "",
     "follow": "",
     "https_port": 443,
     "cert": {"names": [], "directory": "https://acme-v02.api.letsencrypt.org/directory"},
@@ -990,7 +991,7 @@ def setup_cert(cfg, names):
 
 # --- Flere servere ----------------------------------------------------------
 
-SYNC_FIELDS = ("groups", "lists", "domains", "clients", "names", "hosts", "cnames")
+SYNC_FIELDS = ("groups", "lists", "domains", "clients", "names", "hosts", "cnames", "notify")
 
 
 def signature(key, *parts):
@@ -1066,9 +1067,10 @@ class Sync:
         return nonce
 
     def export(self, server):
+        devices = server.stats.first_seen(time.time() - NEW_DAYS * 86400)
         with self.cfg.lock:
             out = {k: self.cfg[k] for k in SYNC_FIELDS}
-            return {"config": json.loads(json.dumps(out)), "dhcp": list(server.kea.hosts),
+            return {"config": json.loads(json.dumps(out)), "dhcp": list(server.kea.hosts), "devices": devices,
                     "paused": max(0.0, server.paused_until - time.time())}
 
     def check(self, new):
@@ -1106,7 +1108,20 @@ class Sync:
         if changed:
             log.info("New rules or names synced from %s", self.url)
             server.reload()
+        self.share_devices(server, new)
         return True
+
+    def share_devices(self, server, new):
+        """Hver server ser kun de enheder, der spørger den. Hovedserveren får resten af vide, så den kan give besked
+        én gang, og svarer med, hvornår den selv så dem første gang."""
+        try:
+            waiting = list(server.stats.untold().items())
+            server.stats.note((client, first, first, 1) for client, first in new["devices"].items())
+            for i in range(0, len(waiting), 50):
+                answer = self.call("/api/devices", {"devices": dict(waiting[i:i + 50])})
+                server.stats.note((client, first, first, 1) for client, first in answer["devices"].items())
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error) as e:
+            log.debug("Could not share new devices: %s", e)     # prøves igen om 10 sekunder
 
     def status(self):
         now = time.time()
@@ -1268,18 +1283,26 @@ class Neighbours:
 
 # --- Statistik --------------------------------------------------------------
 
+NEW_DAYS = 30       # så længe står en enhed på siden over nye
+
+
 class Stats:
     def __init__(self, path, retention_days):
         self.path, self.days = path, retention_days
         self.queue = queue.Queue(maxsize=50000)
         db = self.connect()
+        upgrade = not db.execute("SELECT 1 FROM sqlite_master WHERE name='devices'").fetchone()
         db.executescript("""
             PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS queries(
                 ts REAL, client TEXT, ip TEXT, name TEXT, type INTEGER, status TEXT, reason TEXT, ms REAL);
             CREATE INDEX IF NOT EXISTS queries_ts ON queries(ts);
             CREATE TABLE IF NOT EXISTS seen(client TEXT, ip TEXT, ts REAL, PRIMARY KEY(client, ip));
+            CREATE TABLE IF NOT EXISTS devices(client TEXT PRIMARY KEY, first REAL, last REAL, told INTEGER);
         """)
+        if upgrade:     # dem, der var her i forvejen, er ikke nye
+            with db:
+                db.execute("INSERT INTO devices SELECT client, 0, max(ts), 1 FROM seen WHERE client<>ip GROUP BY client")
         db.close()
         self.stopping = False
         self.thread = threading.Thread(target=self.run, daemon=True)
@@ -1305,6 +1328,37 @@ class Stats:
                 db.executemany("INSERT INTO queries VALUES(?,?,?,?,?,?,?,?)", rows)
                 db.executemany("INSERT OR REPLACE INTO seen VALUES(?,?,?)",
                                {(r[1], r[2]): (r[1], r[2], r[0]) for r in rows}.values())
+                self.note(((client, ts, ts, 0) for client, ts in
+                           {r[1]: r[0] for r in reversed(rows) if r[1] != r[2]}.items()), db)
+
+    def note(self, rows, db=None):
+        """Husk enheder som (MAC-adresse, først set, sidst set, er der givet besked). Det tidligste "først" vinder."""
+        own = db or self.connect()
+        try:
+            own.executemany(
+                "INSERT INTO devices VALUES(?,?,?,?) ON CONFLICT(client) DO UPDATE SET first=min(first, excluded.first), "
+                "last=max(last, excluded.last), told=max(told, excluded.told) "
+                "WHERE excluded.first<first OR excluded.last>last+3600 OR excluded.told>told", rows)
+            if not db:
+                own.commit()
+        finally:
+            if not db:
+                own.close()
+
+    def first_seen(self, since=0.0):
+        """{MAC-adresse: først set}. 0 er en enhed, der var her, før vi begyndte at holde øje."""
+        db = self.connect()
+        try:
+            return dict(db.execute("SELECT client, first FROM devices WHERE first>=? ORDER BY first DESC", (since,)))
+        finally:
+            db.close()
+
+    def untold(self):
+        db = self.connect()
+        try:
+            return dict(db.execute("SELECT client, first FROM devices WHERE NOT told ORDER BY first"))
+        finally:
+            db.close()
 
     def run(self):
         db, cleaned = self.connect(), 0
@@ -1317,6 +1371,7 @@ class Stats:
                     with db:
                         db.execute("DELETE FROM queries WHERE ts < ?", (cleaned - self.days * 86400,))
                         db.execute("DELETE FROM seen WHERE ts < ?", (cleaned - self.days * 86400,))
+                        db.execute("DELETE FROM devices WHERE last < ?", (cleaned - 365 * 86400,))
             except sqlite3.Error as e:
                 log.error("Statistics: %s", e)
         self.flush(db)
@@ -1370,6 +1425,9 @@ class Stats:
             for (ip,) in db.execute("SELECT client FROM seen WHERE client=ip").fetchall():
                 if ip in macs:
                     with db:
+                        first, last = db.execute("SELECT min(ts), max(ts) FROM queries WHERE client=?", (ip,)).fetchone()
+                        if first:
+                            self.note([(macs[ip], first, last, 0)], db)
                         db.execute("UPDATE queries SET client=? WHERE client=?", (macs[ip], ip))
                         db.execute("INSERT INTO seen SELECT ?, ip, ts FROM seen WHERE client=? "
                                    "ON CONFLICT(client, ip) DO UPDATE SET ts=max(ts, excluded.ts)", (macs[ip], ip))
@@ -1725,6 +1783,7 @@ class Server:
         self.sync = Sync(cfg)
         self.cert = Certificate(cfg)
         self.roots = RootCheck()
+        self.notify_error = ""
         self.reload()
 
     def reload(self, gravity=False):
@@ -1874,6 +1933,35 @@ class Server:
         if self.kea.refresh():
             self.reload()
 
+    def report_devices(self):
+        """Giv besked om enheder, der ikke har været på netværket før. Virker det ikke, prøves igen i et døgn."""
+        try:
+            waiting, now = self.stats.untold(), time.time()
+            if not waiting:
+                return
+            # Det første døgn er alle enheder nye for os, og det er der ingen, der vil høre om
+            learning = now - min(self.stats.first_seen().values()) < 86400
+            fresh = [client for client, first in waiting.items() if now - first < 86400]
+            if self.cfg["notify"] and fresh and not learning:
+                ips = self.stats.devices()
+                if self.kea.active and any(not self.has_name(client, ips.get(client, [])) for client in fresh):
+                    self.update_names()     # navnet kom sammen med adressen, så det er der allerede
+                send_notice(self.cfg["notify"], "new_device", [
+                    {"name": self.name_of(client, ips.get(client, [])), "mac": client, "ips": ips.get(client, [])}
+                    for client in fresh])
+                log.info("Told about %d new device(s)", len(fresh))
+            self.notify_error = ""
+            self.stats.note((client, first, first, 1) for client, first in waiting.items())
+        except ValueError as e:
+            if str(e) != self.notify_error:
+                log.warning("Could not tell about a new device: %s", e)
+            self.notify_error = str(e)
+        except sqlite3.Error as e:
+            log.error("Statistics: %s", e)
+
+    def has_name(self, client, ips):
+        return self.name_of(client, ips) not in (client, *ips)
+
     async def housekeeping(self):
         while True:
             await self.neighbours.refresh(30)
@@ -1891,6 +1979,8 @@ class Server:
                 task.add_done_callback(self.tasks.discard)
             if self.kea.due():
                 await self.loop.run_in_executor(None, self.update_names)
+            if not self.sync.url:
+                await self.loop.run_in_executor(None, self.report_devices)
             if self.roots.due() and await self.loop.run_in_executor(None, self.roots.refresh) and self.unbound:
                 self.unbound.restart()      # den husker ellers de forkerte svar i op til et kvarter
             await asyncio.sleep(30)
@@ -1952,6 +2042,71 @@ def groups_of(item_groups, names):
     return [g for i, g in enumerate(names) if group_mask(item_groups, names) >> i & 1]
 
 
+def own_name(policy, device):
+    return next((policy.names[who] for who in (device["id"], *device["ips"]) if who in policy.names), "")
+
+
+def device_overview(server):
+    """Enheder, der er kommet til for nylig, med den nyeste først."""
+    ips, out = server.stats.devices(), []
+    for client, first in server.stats.first_seen(time.time() - NEW_DAYS * 86400).items():
+        device = {"id": client, "name": server.name_of(client, ips.get(client, [])), "ips": ips.get(client, []), "first": first,
+                  "random": bool(int(client[:2], 16) & 2)}      # adressen er fundet på og ikke givet af en fabrik
+        out.append(dict(device, label=own_name(server.policy, device)))
+    return {"devices": out, "notify": server.cfg["notify"], "error": server.notify_error}
+
+
+def take_devices(server, devices):
+    """Enheder, som en anden server har set. Svaret er, hvornår de første gang var på netværket."""
+    if not all(MAC_RE.match(client) for client in devices):
+        raise ValueError("Invalid address")
+    server.stats.note((client.lower(), float(first), float(first), 0) for client, first in devices.items())
+    known = server.stats.first_seen()
+    return {"devices": {client: known[client.lower()] for client in devices}}
+
+
+def is_link(url):
+    try:
+        parts = urllib.parse.urlsplit(url)
+        fine = parts.scheme in ("http", "https") and parts.hostname and parts.port != 0
+    except ValueError:
+        fine = False
+    return bool(fine and len(url) <= 2000 and url.isascii() and url.isprintable() and " " not in url)
+
+
+def send_notice(url, event, devices=()):
+    """Sender en besked til en webhook, fx i Home Assistant. Giver en ValueError, hvis den ikke kom frem."""
+    def describe(d):
+        ip = next((ip for ip in d["ips"] if "." in ip), d["ips"][0] if d["ips"] else "")
+        return d["name"] + (" (%s)" % ip if ip not in ("", d["name"]) else "")
+    text = ", ".join(map(describe, devices))
+    body = {"event": event, "message": text or "unhole", "devices": list(devices)}
+    request = urllib.request.Request(url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"), method="POST", headers={
+        "Content-Type": "application/json", "User-Agent": "unhole"})
+    try:
+        # Aldrig via en proxy: modtageren er som regel på samme netværk
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=5):
+            pass
+    except urllib.error.HTTPError as e:
+        raise ValueError("The webhook answered HTTP %d" % e.code) from None
+    except (OSError, http.client.HTTPException) as e:
+        raise ValueError("The webhook does not answer: %s" % (getattr(e, "reason", "") or e or type(e).__name__)) from None
+
+
+def set_notify(server, url):
+    """Gem adressen på en webhook, når en prøve er kommet frem. En tom adresse slår beskeder fra."""
+    url = url.strip()
+    if url:
+        if not is_link(url):
+            raise ValueError("The address must be a link that starts with http:// or https://")
+        send_notice(url, "test")
+    with server.cfg.lock:
+        server.cfg.data["notify"] = url
+        server.cfg.save()
+    server.notify_error = ""
+    return True
+
+
 def group_overview(server):
     """Alt, hvad websiden skal bruge for at vise og ændre grupper."""
     cfg, policy, seen = server.cfg, server.policy, server.stats.devices()
@@ -1973,7 +2128,7 @@ def group_overview(server):
             devices.append({"id": client, "name": server.name_of(client, ips), "ips": ips, "own": False,
                             "groups": [g for i, g in enumerate(names) if mask >> i & 1]})
     for d in devices:
-        d["label"] = next((policy.names[who] for who in (d["id"], *d["ips"]) if who in policy.names), "")
+        d["label"] = own_name(policy, d)
     devices.sort(key=lambda d: (d["name"] == d["id"], d["name"]))
     return {"groups": names, "devices": devices, "lists": lists}
 
@@ -2180,12 +2335,7 @@ def change_list(server, action, url, kind):
     with cfg.lock:
         same = [x for x in cfg["lists"] if list_key(x) == (url, kind)]
         if action == "add":
-            try:
-                parts = urllib.parse.urlsplit(url)
-                fine = parts.scheme in ("http", "https") and parts.hostname and parts.port != 0
-            except ValueError:
-                fine = False
-            if not fine or len(url) > 2000 or not url.isascii() or not url.isprintable() or " " in url:
+            if not is_link(url):
                 raise ValueError("The address must be a link that starts with http:// or https://")
             if same:
                 raise ValueError("This list is already there")
@@ -2322,6 +2472,8 @@ def make_web(server, password):
                 self.send(200, server.stats.recent(server.name_of, args.get("search", "")[:100], args.get("status", "")))
             elif url.path == "/api/unbound" and server.unbound:
                 self.send(200, server.unbound.overview())
+            elif url.path == "/api/devices":
+                self.send(200, device_overview(server))
             elif url.path == "/api/groups":
                 self.send(200, group_overview(server))
             elif url.path == "/api/records":
@@ -2402,6 +2554,10 @@ def make_web(server, password):
                 return forget_client(server, body["id"])
             elif self.path == "/api/client/name":
                 return name_client(server, body["id"], body["name"])
+            elif self.path == "/api/devices":
+                return self.nonce is not None and take_devices(server, body["devices"])
+            elif self.path == "/api/notify":
+                return set_notify(server, body["url"])
             elif self.path == "/api/record":
                 return add_record(server, body["name"], body["target"])
             elif self.path == "/api/record/remove":

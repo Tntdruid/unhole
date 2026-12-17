@@ -59,7 +59,7 @@ td.step { width:1% } td.wide { width:100% } td.wide .bar { height:12px; margin-t
   <button id="lang"></button>
   <button id="pause">Pause 5 min</button>
 </header>
-<nav aria-label="Pages"><a href="#/overview">Overview</a><a href="#/queries">Queries</a><a href="#/rules">Rules</a><a href="#/groups">Groups</a><a href="#/names">Names</a><a href="#/lists">Lists</a><a href="#/unbound">Unbound</a></nav>
+<nav aria-label="Pages"><a href="#/overview">Overview</a><a href="#/queries">Queries</a><a href="#/rules">Rules</a><a href="#/groups">Groups</a><a href="#/devices">Devices</a><a href="#/names">Names</a><a href="#/lists">Lists</a><a href="#/unbound">Unbound</a></nav>
 <p id="alarm" role="alert" class="warn" hidden></p>
 <p id="error" role="alert" hidden></p>
 
@@ -111,6 +111,20 @@ td.step { width:1% } td.wide { width:100% } td.wide .bar { height:12px; margin-t
 </section>
 </div>
 
+<div id="tab-devices" hidden>
+<section><h2>New devices</h2>
+  <p class="hint">Devices that asked for a name for the first time within the last 30 days.</p>
+  <div class="scroll"><table class="stack"><thead><tr><th>Device</th><th>First seen</th><th></th></tr></thead><tbody id="newdevices"></tbody></table></div>
+</section>
+<section><h2>Message on your phone</h2>
+  <p class="hint">unhole can tell Home Assistant when there is a new device. Make an automation there with a webhook trigger, and paste the address of the webhook here.</p>
+  <form class="filters" id="notify"><input id="notifyurl" type="url" placeholder="http://192.168.1.10:8123/api/webhook/…" aria-label="Address of the webhook" autocomplete="off" spellcheck="false">
+    <button>Save and test</button></form>
+  <p id="notifynote" class="hint" role="status" hidden></p>
+  <p id="notifyerror" class="warn" role="status" hidden></p>
+</section>
+</div>
+
 <div id="tab-names" hidden>
 <section><h2>Local names</h2>
   <p class="hint">Names that only exist on your own network. Point to an IP address or to another name on the list.</p>
@@ -128,6 +142,7 @@ td.step { width:1% } td.wide { width:100% } td.wide .bar { height:12px; margin-t
   <form id="addlist" class="filters"><input id="newlist" type="url" required placeholder="Link to a list, e.g. https://example.com/hosts.txt" aria-label="Link to a list">
     <select id="newlisttype" aria-label="What the list does"><option value="block">Blocks domains</option><option value="allow">Allows domains</option></select><button>Add</button></form>
   <p class="hint">A new list applies to the first group. Click a group to turn the list on or off for it.</p>
+  <div class="filters" id="doh" hidden><button type="button" id="adddoh">Block encrypted DNS</button><span class="hint">Stops browsers and apps that use their own DNS over HTTPS and bypass unhole.</span></div>
   <div class="scroll"><table class="stack"><thead><tr><th>List</th><th class="n">Domains</th><th>Applies to</th><th></th></tr></thead><tbody id="lists"></tbody></table></div></section>
 </div>
 
@@ -308,7 +323,21 @@ const DA = {
   "Memory used": "Brugt hukommelse",
   "Refreshed before they expired": "Fornyet, før de udløb",
   "Old answers used": "Gamle svar brugt",
-  "Being looked up now": "Slås op lige nu"
+  "Being looked up now": "Slås op lige nu",
+  "New devices": "Nye enheder",
+  "Devices that asked for a name for the first time within the last 30 days.": "Enheder, der har slået et navn op for første gang inden for de seneste 30 dage.",
+  "First seen": "Først set",
+  "No new devices": "Ingen nye enheder",
+  "random address, as phones and virtual machines use": "tilfældig adresse, som telefoner og virtuelle maskiner bruger",
+  "Message on your phone": "Besked på telefonen",
+  "unhole can tell Home Assistant when there is a new device. Make an automation there with a webhook trigger, and paste the address of the webhook here.": "unhole kan sige det til Home Assistant, når der er en ny enhed. Lav en automation med en webhook som udløser, og indsæt adressen på webhooken her.",
+  "Address of the webhook": "Adressen på webhooken",
+  "Save and test": "Gem og prøv",
+  "Saved, and a test is sent. If nothing arrives, check the address and the automation.": "Gemt, og en prøve er sendt. Kommer der ikke noget, så tjek adressen og automationen.",
+  "Messages are turned off": "Beskeder er slået fra",
+  "The last message did not arrive: {0}": "Den seneste besked kom ikke frem: {0}",
+  "Block encrypted DNS": "Blokér krypteret DNS",
+  "Stops browsers and apps that use their own DNS over HTTPS and bypass unhole.": "Stopper browsere og apps, der bruger deres egen DNS over HTTPS og går uden om unhole."
 };
 // Beskeder fra serveren er altid på engelsk. Venstre side er et regulært udtryk for hele beskeden
 const DA_SERVER = [
@@ -335,6 +364,9 @@ const DA_SERVER = [
   ["The main server does not answer: (.+)", "Hovedserveren svarer ikke: $1"],
   ["Invalid domain", "Ugyldigt domæne"],
   ["The address must be a link that starts with http:// or https://", "Adressen skal være et link, der begynder med http:// eller https://"],
+  ["The webhook answered HTTP (.+)", "Webhooken svarede HTTP $1"],
+  ["The webhook does not answer: (.+)", "Webhooken svarer ikke: $1"],
+  ["Invalid address", "Ugyldig adresse"],
   ["This list is already there", "Listen er der allerede"],
   ["The last list cannot be removed\\. Turn it off instead", "Den sidste liste kan ikke fjernes. Slå den fra i stedet"],
   ["The rule is saved, but another rule allows (.+), and allowed always wins", "Reglen er gemt, men en anden regel tillader $1, og tilladt vinder altid"],
@@ -505,6 +537,13 @@ function showGroups() {
         await call("/api/group", {action:"remove", name:g}); await loadRules(); })}) : "")),
     ...[devices, rules, lists].map(l => el("td", {className:"n", textContent:count(l, g)})))), "No groups", 4);
 }
+// Et tomt navn giver navnet fra netværket tilbage
+function renameButton(d, reload) {
+  return el("button", {textContent:t("Rename"), ariaLabel:t("Rename") + " " + d.name, onclick: attempt(async () => {
+    const name = prompt(t("Name for {0}", d.name) + (d.label ? ". " + t("Clear the text to use the name from the network again") : ""), d.label || (d.name === d.id ? "" : d.name));
+    if (name === null || name.trim() === d.label || (!d.label && name.trim() === d.name)) return;
+    await call("/api/client/name", {id:d.id, name}); await reload(); })});
+}
 function showDevices() {
   const find = $("devicesearch").value.trim().toLowerCase();
   fill("devices", devices.filter(d => [d.name, d.id, ...d.ips, ...d.groups].some(x => x.toLowerCase().includes(find))).map(d => {
@@ -512,18 +551,20 @@ function showDevices() {
     const about = [d.name === d.id ? "" : d.id, d.ips.length ? (d.ips.find(ip => ip.includes(".")) || "") : t("not seen yet")].filter(Boolean).join(" · ");
     return row(el("td", {className:"name", title:d.ips.join("\n")}, d.name, el("small", {textContent:about})),
       el("td", {className:"groups"}, chips("client", d.id, d, () => { d.own = true; update(); }), none),
-      el("td", {className:"n"}, el("button", {textContent:t("Rename"), ariaLabel:t("Rename") + " " + d.name, onclick: attempt(async () => {
-        const name = prompt(t("Name for {0}", d.name) + (d.label ? ". " + t("Clear the text to use the name from the network again") : ""), d.label || (d.name === d.id ? "" : d.name));
-        if (name === null || name.trim() === d.label || (!d.label && name.trim() === d.name)) return;
-        await call("/api/client/name", {id:d.id, name}); await loadGroups(); })}), " ", d.own && !d.ips.length ? el("button", {textContent:t("Forget"), ariaLabel:t("Forget") + " " + d.name, onclick: attempt(async () => {
+      el("td", {className:"n"}, renameButton(d, loadGroups), " ", d.own && !d.ips.length ? el("button", {textContent:t("Forget"), ariaLabel:t("Forget") + " " + d.name, onclick: attempt(async () => {
         if (!confirm(t("Forget {0}? If the device returns, it gets the group {1}.", d.name, groups[0]))) return;
         await call("/api/client/forget", {id:d.id}); await loadGroups(); })}) : "")); }), "No devices found", 3);
 }
 const changeList = (action, l) => attempt(async () => {
   if (action === "remove" && !confirm(t("Remove the list {0}?", l.url))) return;
   await call("/api/list", {action, url:l.url, type:l.type}); await loadGroups(); setTimeout(refresh, 500); });
+// Vedligeholdes af HaGeZi og har kun servere til krypteret DNS
+const DOH = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/doh.txt";
+const addList = async (url, type) => { await call("/api/list", {action:"add", url, type}); await loadGroups(); setTimeout(refresh, 500); };
+$("adddoh").onclick = attempt(() => addList(DOH, "block"));
 let shownLists;
 function showLists() {
+  $("doh").hidden = lists.some(l => l.url === DOH);
   shownLists = data?.updated;
   fill("lists", lists.map(l => { const got = data?.lists.find(x => x.url === l.url && (x.type || l.type) === l.type);
     return row(el("td", {className:"name"}, l.url, el("small", {textContent:(l.type === "allow" ? t("Allowed") + " · " : "") + (l.enabled ? server(got?.status || "") || t("not downloaded yet") : t("off"))}),
@@ -533,10 +574,25 @@ function showLists() {
         el("button", {textContent:t("Remove"), ariaLabel:t("Remove") + " " + l.url, onclick:changeList("remove", l)}))); }), "No lists", 4);
 }
 $("addlist").onsubmit = ev => { ev.preventDefault(); attempt(async () => {
-  await call("/api/list", {action:"add", url:$("newlist").value, type:$("newlisttype").value}); $("newlist").value = ""; await loadGroups(); setTimeout(refresh, 500); })(); };
+  await addList($("newlist").value, $("newlisttype").value); $("newlist").value = ""; })(); };
 $("devicesearch").oninput = showDevices;
 $("addgroup").onsubmit = ev => { ev.preventDefault(); attempt(async () => {
   await call("/api/group", {action:"add", name:$("newgroup").value, copy:$("copygroup").value}); $("newgroup").value = ""; await loadRules(); })(); };
+
+async function loadNew() {
+  const all = await call("/api/devices");
+  fill("newdevices", all.devices.map(d => row(el("td", {className:"name", title:d.ips.join("\n")}, d.name,
+      el("small", {textContent:[d.name === d.id ? "" : d.id, d.ips.find(ip => ip.includes(".") && ip !== d.name) || ""].filter(Boolean).join(" · ")}),
+      d.random ? el("small", {textContent:t("random address, as phones and virtual machines use")}) : ""),
+    el("td", {textContent:new Date(d.first * 1000).toLocaleString(LOCALE, {dateStyle:"medium", timeStyle:"short"})}),
+    el("td", {className:"n"}, renameButton(d, loadNew)))), "No new devices", 3);
+  if (document.activeElement !== $("notifyurl")) $("notifyurl").value = all.notify;
+  $("notifyerror").hidden = !all.error; $("notifyerror").textContent = all.error ? t("The last message did not arrive: {0}", server(all.error)) : "";
+}
+$("notify").onsubmit = ev => { ev.preventDefault(); attempt(async () => {
+  const url = $("notifyurl").value.trim(); $("notifynote").hidden = true; await call("/api/notify", {url});
+  $("notifynote").textContent = t(url ? "Saved, and a test is sent. If nothing arrives, check the address and the automation." : "Messages are turned off");
+  $("notifynote").hidden = false; await loadNew(); })(); };
 
 let records = [];
 async function loadRecords() { records = await call("/api/records"); showRecords(); }
@@ -596,7 +652,7 @@ $("update").onclick = attempt(async () => { await call("/api/update", {}); setTi
 const tabs = [...document.querySelectorAll("nav a")], tab = () => (tabs.find(a => a.hash === location.hash) || tabs[0]).hash.slice(2);
 function openTab() {
   for (const a of tabs) { const on = a.hash.slice(2) === tab(); $("tab-" + a.hash.slice(2)).hidden = !on; on ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"); }
-  if (tab() === "queries") queries(); else if (tab() === "overview" || tab() === "unbound") refresh(); else if (tab() === "names") attempt(loadRecords)(); else attempt(async () => { data ??= await call("/api/summary"); await loadRules(); })();
+  if (tab() === "queries") queries(); else if (tab() === "overview" || tab() === "unbound") refresh(); else if (tab() === "names") attempt(loadRecords)(); else if (tab() === "devices") attempt(loadNew)(); else attempt(async () => { data ??= await call("/api/summary"); await loadRules(); })();
 }
 addEventListener("hashchange", openTab);
 addEventListener("resize", () => data && tab() === "overview" && chart());

@@ -115,8 +115,40 @@ Nogle enheder spørger altid `8.8.8.8` eller en anden DNS-server. Har du en OPNs
 [os-unhole](https://github.com/Tntdruid/os-unhole) også deres opslag til unhole. Det fjerner selv sine regler, hvis
 unhole holder op med at svare.
 
+Browsere og apps kan også gemme deres opslag i almindelig webtrafik (DNS over HTTPS). Tryk på **Blokér krypteret DNS** på siden
+**Lister** for at tilføje [HaGeZis liste](https://github.com/hagezi/dns-blocklists) over den slags servere. Det stopper ikke en
+app, der går direkte til en IP-adresse, og en telefon, der er sat til en fast privat DNS-server, kan intet slå op, før du
+slår det fra.
+
 unhole skal selv kunne nå rodserverne. Omdirigerer en firewall eller internetudbyderen dens DNS, viser websiden en
 advarsel, og så skal maskinen undtages.
+
+## Nye enheder
+
+Siden **Enheder** viser enheder, der har slået et navn op for første gang inden for de seneste 30 dage. Telefoner kan bruge en
+tilfældig adresse på hvert netværk, så en telefon, du kender, kan godt stå som ny. Enheder på VPN eller bag en anden router
+vises ikke.
+
+unhole kan sende en besked, når der kommer en ny. Lav denne automation i Home Assistant, og ret slutningen af `webhook_id`
+til noget, ingen kan gætte:
+
+```yaml
+alias: Ny enhed på netværket
+triggers:
+  - trigger: webhook
+    webhook_id: unhole-noget-langt
+    allowed_methods: [POST]
+    local_only: true
+actions:
+  - action: notify.notify
+    data:
+      title: Ny enhed på netværket
+      message: "{{ trigger.json.message }}"
+```
+
+Skriv så `http://<Home Assistant>:8123/api/webhook/unhole-noget-langt` på siden **Enheder**. Der sendes en prøve, når du
+gemmer. Home Assistant siger også ja til en adresse, den ikke kender, så tjek, at beskeden kommer frem. På en ny installation
+er der ingen beskeder det første døgn, mens unhole lærer, hvad du har.
 
 ## Lister
 
@@ -165,6 +197,7 @@ Alt ligger i `data/config.json`. Genstart efter ændringer.
 | `groups` | Navne. Den første gælder for klienter, der ikke er nævnt |
 | `clients` | MAC-adresse, IP eller net → grupper |
 | `names` | MAC-adresse, IP eller net → dit eget navn på websiden |
+| `notify` | Webhook, der får besked om nye enheder |
 | `hosts`, `cnames` | Lokale navne som i Pi-hole: `"192.168.1.19 pc.lan pc"` og `"web.lan,pc.lan"` |
 | `opnsense` | `url`, `domain`, `leases` (dynamiske leases med) og `ca_cert` |
 | `https_port`, `cert` | Port og navne til HTTPS. Ret navnene med `--setup-cert` |

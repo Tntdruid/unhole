@@ -45,6 +45,32 @@ minute.
 
 A page that stopped working can be found under **Queries**. Press **Allow** next to the blocked domain.
 
+## New devices
+
+The **Devices** page shows devices that asked for a name for the first time within the last 30 days. Phones can use a random
+address on each network, so a phone you know may appear as new. Devices on a VPN or behind another router are not shown.
+
+unhole can send a message when there is a new one. In Home Assistant, make this automation and change the end of
+`webhook_id` to something nobody can guess:
+
+```yaml
+alias: New device on the network
+triggers:
+  - trigger: webhook
+    webhook_id: unhole-something-long
+    allowed_methods: [POST]
+    local_only: true
+actions:
+  - action: notify.notify
+    data:
+      title: New device on the network
+      message: "{{ trigger.json.message }}"
+```
+
+Then write `http://<Home Assistant>:8123/api/webhook/unhole-something-long` on the **Devices** page. A test is sent when you
+save. Home Assistant also says yes to an address it does not know, so check that the message arrives. On a new installation
+there are no messages for the first day, while unhole learns what you have.
+
 ## Names from OPNsense
 
 The fields under **Configuration** are only for people with an OPNsense firewall that uses Kea DHCP. Leave them empty

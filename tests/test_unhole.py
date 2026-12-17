@@ -1150,6 +1150,129 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(unhole.lists_id(second.cfg), unhole.lists_id(main.cfg))
 
 
+class NewDevices(SyncTests):
+    """Arver node(), pair() og post(). Selve testene i SyncTests skal ikke køres igen."""
+    PHONE = "02:11:22:33:44:55"
+
+    def hook(self, status=200):
+        got = []
+
+        class Hook(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                got.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                self.send_response(status)
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+        web = unhole.ThreadingHTTPServer(("127.0.0.1", 0), Hook)
+        threading.Thread(target=web.serve_forever, daemon=True).start()
+        self.addCleanup(web.server_close)
+        self.addCleanup(web.shutdown)
+        return "http://127.0.0.1:%d/api/webhook/x" % web.server_port, got
+
+    def see(self, server, client, ip, ago=0.0):
+        server.stats.add(time.time() - ago, client, ip, "a.example", 1, "ok", "", 1.0)
+        db = server.stats.connect()
+        server.stats.flush(db)
+        db.close()
+
+    def old(self, server):
+        """Serveren har holdt øje i mere end et døgn."""
+        server.stats.note([(PC, 0, time.time(), 1)])
+
+    def test_devices_from_before_the_upgrade_are_not_new(self):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "stats.db")
+        stats = unhole.Stats(path, 7)
+        stats.add(time.time(), PC, "10.0.0.1", "a.example", 1, "ok", "", 1.0)
+        stats.stop()
+        db = stats.connect()
+        db.execute("DROP TABLE devices")
+        db.close()
+        stats = unhole.Stats(path, 7)
+        stats.add(time.time(), PC, "10.0.0.1", "a.example", 1, "ok", "", 1.0)
+        stats.add(time.time(), TV, "10.0.0.2", "a.example", 1, "ok", "", 1.0)
+        stats.add(time.time(), "10.0.0.3", "10.0.0.3", "a.example", 1, "ok", "", 1.0)   # uden MAC, fx over VPN
+        stats.stop()
+        self.assertEqual(list(stats.untold()), [TV])
+        self.assertEqual(stats.first_seen()[PC], 0)
+        unhole.Stats(path, 7).stop()
+        self.assertEqual(list(stats.untold()), [TV], "det er kun nye første gang")
+
+    def test_one_message_with_name(self):
+        url, got = self.hook()
+        server = self.node(hosts=["10.0.0.5 telefon.lan"], notify=url)
+        self.old(server)
+        self.see(server, self.PHONE, "fd00::5")
+        self.see(server, self.PHONE, "10.0.0.5", -1)
+        server.report_devices()
+        server.report_devices()
+        self.see(server, self.PHONE, "10.0.0.6", -9)
+        server.report_devices()
+        self.assertEqual([(g["event"], g["message"], g["devices"][0]["mac"]) for g in got],
+                         [("new_device", "telefon.lan (10.0.0.5)", self.PHONE)])
+
+    def test_quiet_while_learning_and_without_webhook(self):
+        url, got = self.hook()
+        server = self.node(notify=url)
+        server.report_devices()
+        self.see(server, self.PHONE, "10.0.0.5")
+        server.report_devices()
+        self.assertEqual((got, server.stats.untold()), ([], {}))
+        server.cfg.data["notify"] = ""
+        self.old(server)
+        self.see(server, TV, "10.0.0.6")
+        server.report_devices()
+        self.assertEqual((got, server.stats.untold()), ([], {}))
+
+    def test_tries_again_until_it_works(self):
+        bad, _ = self.hook(500)
+        good, got = self.hook()
+        server = self.node(notify=bad)
+        self.old(server)
+        self.see(server, TV, "10.0.0.6")
+        server.report_devices()
+        self.assertEqual(unhole.device_overview(server)["error"], "The webhook answered HTTP 500")
+        server.cfg.data["notify"] = good
+        server.report_devices()
+        self.assertEqual((len(got), server.notify_error), (1, ""))
+
+    def test_two_servers_tell_once(self):
+        url, got = self.hook()
+        main, second = self.pair()
+        self.old(main)
+        self.assertTrue(second.sync.pull(second), second.sync.error)
+        # Adressen gemmes på hovedserveren, også når den skrives på nummer to, og prøves først
+        self.assertEqual(self.post(second, "/api/notify", {"url": url})[0], 200)
+        self.assertEqual((main.cfg["notify"], second.cfg["notify"], got.pop()["event"]), (url, url, "test"))
+        self.assertEqual(self.post(second, "/api/notify", {"url": "http://127.0.0.1:1/x"})[0], 400)
+        self.assertEqual(self.post(main, "/api/notify", {"url": "file:///etc/passwd"})[0], 400)
+        self.assertEqual(main.cfg["notify"], url, "en adresse, der ikke virker, gemmes ikke")
+
+        self.see(second, self.PHONE, "10.0.0.5", 60)     # har kun spurgt nummer to
+        self.see(second, PC, "10.0.0.1")                 # ny for nummer to, men hovedserveren kender den
+        self.see(main, self.PHONE, "10.0.0.5")
+        second.sync.pull(second)
+        self.assertEqual(second.stats.untold(), {})
+        main.report_devices()
+        self.assertEqual([[d["mac"] for d in g["devices"]] for g in got], [[self.PHONE]])
+        for server in (main, second):
+            shown = unhole.device_overview(server)["devices"]
+            self.assertEqual([(d["id"], d["random"]) for d in shown], [(self.PHONE, True)])
+            self.assertLess(shown[0]["first"], time.time() - 50)
+
+    def test_only_a_server_can_report_devices(self):
+        main = self.node()
+        self.assertEqual(self.post(main, "/api/devices", {"devices": {TV: 1}})[0], 404)
+        self.assertEqual(main.stats.first_seen(), {})
+
+
+for name in [n for n in dir(SyncTests) if n.startswith("test_")]:
+    setattr(NewDevices, name, None)
+
+
 class ImportTests(Base):
     def test_import(self):
         api = {"groups": {"groups": [{"id": 0, "name": "Default", "enabled": True}, {"id": 3, "name": "TV", "enabled": True},
@@ -1461,7 +1584,7 @@ class Danish(unittest.TestCase):
         used = set(re.findall(r'\bt\("([^"]+)"', script)) | set(re.findall(r'(?:\?|:) "([A-Z][a-z][^"]*)"(?=[^"]*\))', script))
         html = self.page.split("<main>")[1].split("<script>")[0] if "<main>" in self.page else self.page.split("<header>")[1].split("<script>")[0]
         used |= {x.strip() for x in re.findall(r">([^<>]*[A-Za-z][^<>]*)<", html)} | set(re.findall(r'(?:placeholder|aria-label)="([^"]+)"', html))
-        self.assertEqual(sorted(used - set(self.words) - {"unhole", "Status", "Pause 5 min", "Regex", "Alias", "Unbound"}), [])
+        self.assertEqual(sorted(used - set(self.words) - {"unhole", "Status", "Pause 5 min", "Regex", "Alias", "Unbound", "http://192.168.1.10:8123/api/webhook/…"}), [])
         for en, da in self.words.items():
             self.assertEqual(sorted(re.findall(r"\{\d\}", en)), sorted(re.findall(r"\{\d\}", da)), en)
 
@@ -1473,7 +1596,8 @@ class Danish(unittest.TestCase):
         with open(os.path.join(ROOT, "unhole.py"), encoding="utf-8") as f:
             tree = ast.parse(f.read())
         change = [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name in (
-            "change_rule", "change_group", "change_list", "add_record", "remove_record", "name_client")]
+            "change_rule", "change_group", "change_list", "add_record", "remove_record", "name_client", "set_notify", "send_notice",
+            "take_devices")]
         self.assertGreaterEqual(len(change), 4)
         texts = {n.value for f in change for n in ast.walk(f) if isinstance(n, ast.Constant) and isinstance(n.value, str)
                  and n.value != ast.get_docstring(f, clean=False) and re.match(r"(%s |[A-Z][A-Za-z]* |unhole )[a-z]+", n.value)}
