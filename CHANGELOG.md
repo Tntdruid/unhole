@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.10 (2026-12-17)
+
+- New page: Live. It shows every query as it happens, and you can stop it, search, and show only what is blocked.
+
 ## 0.9 (2026-12-17)
 
 - New page: Devices. It shows devices that are new on the network within the last 30 days.

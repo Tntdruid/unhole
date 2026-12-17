@@ -1273,6 +1273,37 @@ for name in [n for n in dir(SyncTests) if n.startswith("test_")]:
     setattr(NewDevices, name, None)
 
 
+class LiveTests(Base):
+    def test_only_what_is_new(self):
+        stats = unhole.Stats(os.path.join(self.tmp.name, "live.db"), 7)
+        self.addCleanup(stats.stop)
+        add = lambda name: stats.add(time.time(), PC, "10.0.0.1", name, 28, "blocked", "list", 1.0)
+        live = lambda after: stats.live(lambda client, ips: "pc.lan", after)
+        names = lambda got: [x["name"] for x in got["rows"]]
+        self.assertEqual(live(0)["rows"], [])
+        for i in range(150):
+            add("n%d" % i)
+        first = live(0)
+        self.assertEqual(names(first), ["n%d" % i for i in range(50, 150)])
+        self.assertEqual({k: first["rows"][0][k] for k in ("client", "ip", "type", "status", "reason")},
+                         {"client": "pc.lan", "ip": "10.0.0.1", "type": "AAAA", "status": "blocked", "reason": "list"})
+        self.assertEqual(names(live(first["last"])), [])
+        add("ny")
+        self.assertEqual(names(live(first["last"])), ["ny"])
+        for i in range(1500):
+            add("x")
+        self.assertEqual(len(live(first["last"])["rows"]), 1000, "hukommelsen må ikke vokse")
+
+    def test_numbers_rise_after_a_restart(self):
+        """Ellers ville en åben side vente på, at den nye server nåede op på det gamle nummer."""
+        old = unhole.Stats(os.path.join(self.tmp.name, "a.db"), 7)
+        old.add(time.time(), PC, "10.0.0.1", "a", 1, "ok", "", 1.0)
+        old.stop()
+        new = unhole.Stats(os.path.join(self.tmp.name, "a.db"), 7)
+        self.addCleanup(new.stop)
+        self.assertGreater(new.number, old.number)
+
+
 class ImportTests(Base):
     def test_import(self):
         api = {"groups": {"groups": [{"id": 0, "name": "Default", "enabled": True}, {"id": 3, "name": "TV", "enabled": True},

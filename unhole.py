@@ -1290,6 +1290,8 @@ class Stats:
     def __init__(self, path, retention_days):
         self.path, self.days = path, retention_days
         self.queue = queue.Queue(maxsize=50000)
+        # Det seneste til live-loggen. Numrene begynder ved klokken, så de også stiger efter en genstart
+        self.latest, self.number, self.lock = collections.deque(maxlen=1000), int(time.time() * 1000), threading.Lock()
         db = self.connect()
         upgrade = not db.execute("SELECT 1 FROM sqlite_master WHERE name='devices'").fetchone()
         db.executescript("""
@@ -1314,10 +1316,23 @@ class Stats:
         return db
 
     def add(self, *row):
+        with self.lock:
+            self.number += 1
+            self.latest.append((self.number, row))
         try:
             self.queue.put_nowait(row)
         except queue.Full:
             pass    # DNS er vigtigere end statistik
+
+    def live(self, name_of, after):
+        """Opslag siden nummer "after", ældste først. Uden et nummer de seneste 100."""
+        with self.lock:
+            last, rows = self.number, list(self.latest)
+        rows = [row for number, row in rows if number > after] if after else [row for _, row in rows[-100:]]
+        names = {(client, ip): name_of(client, [ip]) for client, ip in {row[1:3] for row in rows}}
+        return {"last": last, "rows": [
+            {"ts": ts, "client": names[client, ip], "ip": ip, "name": name, "type": TYPES.get(qtype, str(qtype)),
+             "status": status, "reason": reason, "ms": ms} for ts, client, ip, name, qtype, status, reason, ms in rows]}
 
     def flush(self, db):
         rows = []
@@ -2470,6 +2485,9 @@ def make_web(server, password):
                 self.send(200, data)
             elif url.path == "/api/queries":
                 self.send(200, server.stats.recent(server.name_of, args.get("search", "")[:100], args.get("status", "")))
+            elif url.path == "/api/live":
+                after = args.get("after", "")
+                self.send(200, server.stats.live(server.name_of, int(after) if re.fullmatch("[0-9]{1,18}", after) else 0))
             elif url.path == "/api/unbound" and server.unbound:
                 self.send(200, server.unbound.overview())
             elif url.path == "/api/devices":

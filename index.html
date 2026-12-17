@@ -59,7 +59,7 @@ td.step { width:1% } td.wide { width:100% } td.wide .bar { height:12px; margin-t
   <button id="lang"></button>
   <button id="pause">Pause 5 min</button>
 </header>
-<nav aria-label="Pages"><a href="#/overview">Overview</a><a href="#/queries">Queries</a><a href="#/rules">Rules</a><a href="#/groups">Groups</a><a href="#/devices">Devices</a><a href="#/names">Names</a><a href="#/lists">Lists</a><a href="#/unbound">Unbound</a></nav>
+<nav aria-label="Pages"><a href="#/overview">Overview</a><a href="#/queries">Queries</a><a href="#/live">Live</a><a href="#/rules">Rules</a><a href="#/groups">Groups</a><a href="#/devices">Devices</a><a href="#/names">Names</a><a href="#/lists">Lists</a><a href="#/unbound">Unbound</a></nav>
 <p id="alarm" role="alert" class="warn" hidden></p>
 <p id="error" role="alert" hidden></p>
 
@@ -82,6 +82,15 @@ td.step { width:1% } td.wide { width:100% } td.wide .bar { height:12px; margin-t
   <div class="filters"><input id="search" type="search" placeholder="Search domain or IP" aria-label="Search domain or IP">
     <select id="status" aria-label="Status"><option value="">All</option><option value="blocked">Blocked</option><option value="ok">Allowed</option><option value="local">Local</option><option value="error">Error</option></select></div>
   <div class="scroll"><table><thead><tr><th>Time</th><th>Domain</th><th>Client</th><th>Answer</th><th></th></tr></thead><tbody id="queries"></tbody></table></div>
+</section>
+</div>
+
+<div id="tab-live" hidden>
+<section><div class="head"><h2>Live log</h2><button id="hold">Stop</button></div>
+  <div class="filters"><input id="livesearch" type="search" placeholder="Search domain, device or IP" aria-label="Search domain, device or IP">
+    <select id="livestatus" aria-label="Status"><option value="">All</option><option value="blocked">Blocked</option><option value="ok">Allowed</option><option value="local">Local</option><option value="error">Error</option></select></div>
+  <div class="scroll"><table><thead><tr><th>Time</th><th>Domain</th><th>Client</th><th>Answer</th></tr></thead><tbody id="live"></tbody></table></div>
+  <p class="hint">Every query to this server as it happens, with the newest at the top.</p>
 </section>
 </div>
 
@@ -324,6 +333,13 @@ const DA = {
   "Refreshed before they expired": "Fornyet, før de udløb",
   "Old answers used": "Gamle svar brugt",
   "Being looked up now": "Slås op lige nu",
+  "Live": "Live",
+  "Live log": "Live-log",
+  "Stop": "Stop",
+  "Continue": "Fortsæt",
+  "Search domain, device or IP": "Søg domæne, enhed eller IP",
+  "Every query to this server as it happens, with the newest at the top.": "Alle opslag hos denne server, mens de sker, med det nyeste øverst.",
+  "Waiting for queries…": "Venter på opslag…",
   "New devices": "Nye enheder",
   "Devices that asked for a name for the first time within the last 30 days.": "Enheder, der har slået et navn op for første gang inden for de seneste 30 dage.",
   "First seen": "Først set",
@@ -644,6 +660,37 @@ const queries = attempt(async () => {
     el("td", {}, STATUS[q.status], el("small", {textContent:server(q.reason) || Math.round(q.ms) + " ms"})),
     el("td", {}, !q.name || q.status === "local" || q.status === "error" ? "" : ruleButton(q.name, q.status)))), "No queries found", 5);
 });
+// Live-loggen henter det nye hvert sekund, men kun mens den er fremme
+const LINES = 500;
+let lines = [], lastLine = 0, holding = false, liveTimer;
+function liveRow(q) {
+  const find = $("livesearch").value.trim().toLowerCase(), status = $("livestatus").value;
+  q.row.hidden = !!(status && q.status !== status) || ![q.name, q.client, q.ip].some(x => x.toLowerCase().includes(find));
+}
+async function live() {
+  clearTimeout(liveTimer);
+  if (tab() !== "live" || holding || document.hidden) return;
+  await attempt(async () => {
+    const asked = lastLine, got = await call("/api/live?after=" + asked);
+    if (asked !== lastLine || holding) return;    // et andet kald nåede det først
+    lastLine = got.last;
+    const fresh = got.rows.reverse().slice(0, LINES);
+    for (const q of fresh) {
+      q.row = row(el("td", {textContent:new Date(q.ts * 1000).toLocaleTimeString(LOCALE)}), el("td", {className:"name"}, q.name || ".", el("small", {textContent:q.type})),
+        el("td", {className:"name", title:q.ip, textContent:q.client}),
+        el("td", {className:q.status === "blocked" || q.status === "error" ? "warn" : ""}, STATUS[q.status], el("small", {textContent:server(q.reason) || Math.round(q.ms) + " ms"})));
+      liveRow(q);
+    }
+    if (!lines.length) fill("live", fresh.map(q => q.row), "Waiting for queries…", 4);
+    else $("live").prepend(...fresh.map(q => q.row));
+    lines = [...fresh, ...lines];
+    for (const q of lines.splice(LINES)) q.row.remove();
+  })();
+  clearTimeout(liveTimer); liveTimer = setTimeout(live, 1000);
+}
+$("livesearch").oninput = $("livestatus").onchange = () => lines.forEach(liveRow);
+$("hold").onclick = () => { holding = !holding; $("hold").textContent = t(holding ? "Continue" : "Stop"); live(); };
+document.addEventListener("visibilitychange", live);
 let typing;
 $("search").oninput = () => { clearTimeout(typing); typing = setTimeout(queries, 250); };
 $("status").onchange = $("again").onclick = queries; $("hours").onchange = refresh;
@@ -652,7 +699,7 @@ $("update").onclick = attempt(async () => { await call("/api/update", {}); setTi
 const tabs = [...document.querySelectorAll("nav a")], tab = () => (tabs.find(a => a.hash === location.hash) || tabs[0]).hash.slice(2);
 function openTab() {
   for (const a of tabs) { const on = a.hash.slice(2) === tab(); $("tab-" + a.hash.slice(2)).hidden = !on; on ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"); }
-  if (tab() === "queries") queries(); else if (tab() === "overview" || tab() === "unbound") refresh(); else if (tab() === "names") attempt(loadRecords)(); else if (tab() === "devices") attempt(loadNew)(); else attempt(async () => { data ??= await call("/api/summary"); await loadRules(); })();
+  if (tab() === "queries") queries(); else if (tab() === "live") live(); else if (tab() === "overview" || tab() === "unbound") refresh(); else if (tab() === "names") attempt(loadRecords)(); else if (tab() === "devices") attempt(loadNew)(); else attempt(async () => { data ??= await call("/api/summary"); await loadRules(); })();
 }
 addEventListener("hashchange", openTab);
 addEventListener("resize", () => data && tab() === "overview" && chart());
