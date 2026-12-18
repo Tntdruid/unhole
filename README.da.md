@@ -156,7 +156,7 @@ er der ingen beskeder det første døgn, mens unhole lærer, hvad du har.
 Opdateringer kommer med en ny version af unhole, eller når du bygger den igen på hver server, én ad gangen:
 
 ```bash
-docker compose build --pull && docker compose up -d
+docker compose build --pull --no-cache && docker compose up -d
 ```
 
 ## Lister

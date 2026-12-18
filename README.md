@@ -159,7 +159,7 @@ there are no messages for the first day, while unhole learns what you have.
 Updates come with a new version of unhole, or when you build it again on each server, one at a time:
 
 ```bash
-docker compose build --pull && docker compose up -d
+docker compose build --pull --no-cache && docker compose up -d
 ```
 
 ## Lists

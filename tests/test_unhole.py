@@ -1703,6 +1703,13 @@ class HomeAssistant(Base):
         self.assertEqual(re.search(r'^version: "(.+)"$', read("config.yaml"), re.M)[1],
                          re.search(r"^## (\d\S*)", read("CHANGELOG.md"), re.M)[1])
 
+    def test_the_image_gets_the_newest_packages(self):
+        """Pythons billede på Docker Hub kan være dage bagefter Alpine. Så hjalp det ikke at bygge igen."""
+        with open(os.path.join(ROOT, "Dockerfile"), encoding="utf-8") as f:
+            self.assertRegex(f.read(), r"(?m)^RUN apk upgrade --no-cache && apk add")
+        with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as f:
+            self.assertIn("docker compose build --pull --no-cache", f.read())
+
     def test_every_option_is_explained(self):
         names = lambda name, start: re.findall(r"^  (\w+):", open(os.path.join(ROOT, name), encoding="utf-8")     # noqa: SIM115
                                                .read().split(start + ":\n")[1], re.M)

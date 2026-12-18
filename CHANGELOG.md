@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.11.1 (2026-12-18)
+
+- Fixed: building the image again did not give the newest packages from Alpine, such as busybox and sqlite, until the Python
+  image on Docker Hub was built again. Build with `docker compose build --pull --no-cache`.
+
 ## 0.11 (2026-12-18)
 
 - Messages through the webhook when something has been wrong for a while, and when it is fixed: the other server stops
