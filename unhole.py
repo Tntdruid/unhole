@@ -25,11 +25,13 @@ import functools
 import getpass
 import hashlib
 import hmac
+import io
 import http.client
 import ipaddress
 import json
 import logging
 import mmap
+import platform
 import os
 import queue
 import re
@@ -42,6 +44,7 @@ import ssl
 import struct
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 import urllib.error
@@ -67,6 +70,7 @@ DEFAULTS = {
     "hosts": [],
     "cnames": [],
     "notify": "",
+    "notify_lang": "en",
     "follow": "",
     "https_port": 443,
     "cert": {"names": [], "directory": "https://acme-v02.api.letsencrypt.org/directory"},
@@ -991,7 +995,9 @@ def setup_cert(cfg, names):
 
 # --- Flere servere ----------------------------------------------------------
 
-SYNC_FIELDS = ("groups", "lists", "domains", "clients", "names", "hosts", "cnames", "notify")
+SYNC_FIELDS = ("groups", "lists", "domains", "clients", "names", "hosts", "cnames", "notify", "notify_lang")
+# Felter, en ældre hovedserver ikke sender. Felter, den kender, og vi ikke gør, springes over
+OPTIONAL = {"notify_lang"}
 
 
 def signature(key, *parts):
@@ -1076,7 +1082,7 @@ class Sync:
     def check(self, new):
         """Sig nej til noget, der ville ødelægge denne server."""
         config = new["config"]
-        if set(config) != set(SYNC_FIELDS) or not config["groups"]:
+        if set(SYNC_FIELDS) - OPTIONAL - set(config) or not config["groups"]:
             raise ValueError("unknown answer - run the same version on both servers")
         if (self.cfg["domains"] and not config["domains"]) or (self.cfg["lists"] and not config["lists"]):
             raise ValueError("the main server is empty - keeping the old rules")
@@ -1097,10 +1103,11 @@ class Sync:
             log.info("The connection to %s works again", self.url)
         self.error, self.last_ok = "", time.time()
         server.paused_until = time.time() + new["paused"] if new["paused"] > 0 else 0.0
+        config = {k: v for k, v in new["config"].items() if k in SYNC_FIELDS}
         with self.cfg.lock:
-            changed = any(self.cfg[k] != v for k, v in new["config"].items())
+            changed = any(self.cfg[k] != v for k, v in config.items())
             if changed:
-                self.cfg.data.update(new["config"])
+                self.cfg.data.update(config)
                 self.cfg.save()
             if server.kea.hosts != new["dhcp"]:
                 server.kea.hosts, changed = new["dhcp"], True
@@ -1660,6 +1667,95 @@ class Unbound:
                 self.proc.kill()
 
 
+class Alarms:
+    """Giv besked, når noget har været galt et stykke tid, og igen, når det er i orden."""
+
+    def __init__(self):
+        self.since, self.told = {}, {}      # nøgle: hvornår det begyndte / (teksten, der blev sendt, giv besked når løst)
+
+    def check(self, server, now=None):
+        now, problems = now or time.time(), server.problems()
+        self.since = {key: self.since.get(key, now) for key in problems}
+        messages = [(key, "problem", "Problem", text) for key, (text, wait, _fixed) in problems.items()
+                    if key not in self.told and now - self.since[key] >= wait]
+        messages += [(key, "fixed", "Fixed", text) for key, (text, fixed) in self.told.items() if key not in problems]
+        for key, event, title, text in messages:
+            if event == "fixed" and not self.told[key][1]:
+                del self.told[key]
+                continue
+            if server.cfg["notify"]:
+                try:
+                    send_notice(server.cfg["notify"], event, title=notice(server.cfg, title), text=text)
+                except ValueError as e:
+                    server.notify_error = str(e)
+                    return      # prøves igen om lidt
+                log.info("Told: %s", text)
+            if event == "fixed":
+                del self.told[key]
+            else:
+                self.told[key] = (text, problems[key][2])
+
+
+class Updates:
+    """Har Alpine nyere pakker, fx Unbound og OpenSSL, end dem i billedet, eller er der en nyere Python i samme serie?"""
+
+    def __init__(self, root="/"):
+        self.root, self.found, self.error = root, [], ""
+        self.last = time.monotonic() - 86400 + 600     # første gang ti minutter efter start
+
+    def file(self, *path):
+        return os.path.join(self.root, *path)
+
+    def due(self):
+        return os.path.exists(self.file("lib", "apk", "db", "installed")) and time.monotonic() - self.last > 86400
+
+    @staticmethod
+    def fetch(url):
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "unhole"}), timeout=30) as r:
+            return r.read(50 << 20)
+
+    @staticmethod
+    def packages(text):
+        """{navn: version} fra Alpines egne lister."""
+        out, name = {}, None
+        for line in text.splitlines():
+            if line.startswith("P:"):
+                name = line[2:]
+            elif line.startswith("V:") and name:
+                out[name] = line[2:]
+            elif not line:
+                name = None
+        return out
+
+    def check(self):
+        self.last = time.monotonic()
+        try:
+            with open(self.file("lib", "apk", "db", "installed"), encoding="utf-8") as f:
+                installed = self.packages(f.read())
+            with open(self.file("etc", "apk", "arch"), encoding="utf-8") as f:
+                arch = f.read().strip()
+            with open(self.file("etc", "apk", "repositories"), encoding="utf-8") as f:
+                repos = [line.strip().rstrip("/") for line in f if line.strip().startswith(("http://", "https://"))]
+            latest = {}
+            for repo in repos:
+                with tarfile.open(fileobj=io.BytesIO(self.fetch("%s/%s/APKINDEX.tar.gz" % (repo, arch)))) as index:
+                    latest.update(self.packages(index.extractfile("APKINDEX").read().decode("utf-8", "replace")))
+            # Den nyeste udgave i en gren er altid den, der står i listen, så en anden udgave er nyere
+            found = ["%s %s → %s" % (name, version, latest[name]) for name, version in sorted(installed.items())
+                     if latest.get(name, version) != version]
+            newest = json.loads(self.fetch("https://endoflife.date/api/python/%d.%d.json" % sys.version_info[:2]))["latest"]
+            if tuple(map(int, newest.split("."))) > sys.version_info[:3]:
+                found.append("Python %s → %s" % (platform.python_version(), newest))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, tarfile.TarError, http.client.HTTPException) as e:
+            self.error = str(e) or type(e).__name__
+            log.warning("Could not check for updates: %s", self.error)
+            self.last -= 86400 - 3600   # igen om en time
+            return
+        if found != self.found and found:
+            log.info("Updates for the image: %s", ", ".join(found))
+        self.found, self.error = found, ""
+
+
 class RootCheck:
     """Kan vi tale med de rigtige rodservere? Omdirigerer en firewall eller udbyder DNS, svarer en anden i deres sted.
     Så kan Unbound ikke slå noget op, og brugeren ser kun SERVFAIL."""
@@ -1799,6 +1895,7 @@ class Server:
         self.cert = Certificate(cfg)
         self.roots = RootCheck()
         self.notify_error = ""
+        self.alarms, self.updates = Alarms(), Updates()
         self.reload()
 
     def reload(self, gravity=False):
@@ -1961,7 +2058,7 @@ class Server:
                 ips = self.stats.devices()
                 if self.kea.active and any(not self.has_name(client, ips.get(client, [])) for client in fresh):
                     self.update_names()     # navnet kom sammen med adressen, så det er der allerede
-                send_notice(self.cfg["notify"], "new_device", [
+                send_notice(self.cfg["notify"], "new_device", title=notice(self.cfg, "New device"), devices=[
                     {"name": self.name_of(client, ips.get(client, [])), "mac": client, "ips": ips.get(client, [])}
                     for client in fresh])
                 log.info("Told about %d new device(s)", len(fresh))
@@ -1973,6 +2070,36 @@ class Server:
             self.notify_error = str(e)
         except sqlite3.Error as e:
             log.error("Statistics: %s", e)
+
+    def problems(self):
+        """Det, der er galt lige nu: {nøgle: (tekst, sekunder før der gives besked, giv også besked, når det er løst)}."""
+        me, out, now = socket.gethostname(), {}, time.time()
+        def add(key, wait, text, *args, fixed=True):
+            out[key] = (notice(self.cfg, text, *args), wait, fixed)
+        if self.roots.error:
+            add("roots", 300, "{0} cannot look up names: the root servers do not answer" if self.roots.error == RootCheck.SILENT
+                else "{0} cannot look up names: another DNS server answers instead of the root servers", me)
+        if self.cert.error:
+            add("cert", 3600, "{0} cannot renew its certificate: {1}", me, self.cert.error)
+        if self.unbound and self.unbound.restarts:
+            add("unbound %d" % self.unbound.restarts, 0, "Unbound on {0} stopped and was started again", me, fixed=False)
+        if self.updates.found:
+            add("updates " + " ".join(self.updates.found), 0, "{0} can be updated: {1}. Build unhole again to get it", me,
+                ", ".join(self.updates.found), fixed=False)
+        if self.sync.url:
+            if self.sync.error:
+                add("sync", 300, "{0} cannot reach the main server: {1}", me, self.sync.error)
+            return out
+        failed = sorted({urllib.parse.urlsplit(x["url"]).hostname or x["url"] for x in self.gravity.info["lists"]
+                         if x["status"] not in ("downloaded", "unchanged")})
+        if failed:
+            add("lists", 0, "Lists could not be downloaded: {0}", ", ".join(failed))
+        if self.kea.lasting_error():
+            add("kea", 0, "{0} cannot get names from OPNsense: {1}", me, self.kea.lasting_error())
+        for ip, seen in list(self.sync.followers.items()):
+            if now - seen > 300:
+                add("follower " + ip, 0, "{0} has stopped syncing from the main server", self.policy.reverse.get(ip, ip))
+        return out
 
     def has_name(self, client, ips):
         return self.name_of(client, ips) not in (client, *ips)
@@ -1996,6 +2123,9 @@ class Server:
                 await self.loop.run_in_executor(None, self.update_names)
             if not self.sync.url:
                 await self.loop.run_in_executor(None, self.report_devices)
+            if self.updates.due():
+                await self.loop.run_in_executor(None, self.updates.check)
+            await self.loop.run_in_executor(None, self.alarms.check, self)
             if self.roots.due() and await self.loop.run_in_executor(None, self.roots.refresh) and self.unbound:
                 self.unbound.restart()      # den husker ellers de forkerte svar i op til et kvarter
             await asyncio.sleep(30)
@@ -2089,13 +2219,40 @@ def is_link(url):
     return bool(fine and len(url) <= 2000 and url.isascii() and url.isprintable() and " " not in url)
 
 
-def send_notice(url, event, devices=()):
+# Beskeder til telefonen. Websiden oversætter selv, men en besked skal være på dansk, når den sendes
+NOTICE_DA = {
+    "New device": "Ny enhed",
+    "Problem": "Problem",
+    "Fixed": "Løst",
+    "Test": "Prøve",
+    "This is a test from unhole": "Dette er en prøve fra unhole",
+    "{0} cannot look up names: the root servers do not answer": "{0} kan ikke slå navne op: rodserverne svarer ikke",
+    "{0} cannot look up names: another DNS server answers instead of the root servers":
+        "{0} kan ikke slå navne op: en anden DNS-server svarer i stedet for rodserverne",
+    "{0} cannot renew its certificate: {1}": "{0} kan ikke forny sit certifikat: {1}",
+    "Unbound on {0} stopped and was started again": "Unbound på {0} stoppede og blev startet igen",
+    "{0} can be updated: {1}. Build unhole again to get it": "{0} kan opdateres: {1}. Byg unhole igen for at få det",
+    "{0} cannot reach the main server: {1}": "{0} kan ikke nå hovedserveren: {1}",
+    "Lists could not be downloaded: {0}": "Lister kunne ikke hentes: {0}",
+    "{0} cannot get names from OPNsense: {1}": "{0} kan ikke hente navne fra OPNsense: {1}",
+    "{0} has stopped syncing from the main server": "{0} er holdt op med at hente fra hovedserveren",
+}
+
+
+TEST_NOTICE = "This is a test from unhole"
+
+
+def notice(cfg, text, *args):
+    return (NOTICE_DA.get(text, text) if cfg["notify_lang"] == "da" else text).format(*args)
+
+
+def send_notice(url, event, devices=(), title="", text=""):
     """Sender en besked til en webhook, fx i Home Assistant. Giver en ValueError, hvis den ikke kom frem."""
     def describe(d):
         ip = next((ip for ip in d["ips"] if "." in ip), d["ips"][0] if d["ips"] else "")
         return d["name"] + (" (%s)" % ip if ip not in ("", d["name"]) else "")
-    text = ", ".join(map(describe, devices))
-    body = {"event": event, "message": text or "unhole", "devices": list(devices)}
+    text = text or ", ".join(map(describe, devices))
+    body = {"event": event, "title": title or "unhole", "message": text or "unhole", "devices": list(devices)}
     request = urllib.request.Request(url, data=json.dumps(body, ensure_ascii=False).encode("utf-8"), method="POST", headers={
         "Content-Type": "application/json", "User-Agent": "unhole"})
     try:
@@ -2108,15 +2265,16 @@ def send_notice(url, event, devices=()):
         raise ValueError("The webhook does not answer: %s" % (getattr(e, "reason", "") or e or type(e).__name__)) from None
 
 
-def set_notify(server, url):
+def set_notify(server, url, lang="en"):
     """Gem adressen på en webhook, når en prøve er kommet frem. En tom adresse slår beskeder fra."""
-    url = url.strip()
+    url, lang = url.strip(), "da" if lang == "da" else "en"
     if url:
         if not is_link(url):
             raise ValueError("The address must be a link that starts with http:// or https://")
-        send_notice(url, "test")
+        words = {"notify_lang": lang}
+        send_notice(url, "test", title=notice(words, "Test"), text=notice(words, TEST_NOTICE))
     with server.cfg.lock:
-        server.cfg.data["notify"] = url
+        server.cfg.data.update(notify=url, notify_lang=lang)
         server.cfg.save()
     server.notify_error = ""
     return True
@@ -2478,7 +2636,7 @@ def make_web(server, password):
                 data.update(gravity=server.gravity.n, lists=server.gravity.info["lists"],
                             names=len(server.policy.forward), names_error=server.kea.lasting_error(),
                             cert_error=server.cert.error, dns_error=server.roots.error,
-                            sync=server.sync.status(),
+                            sync=server.sync.status(), updates=server.updates.found,
                             updated=server.gravity.info["time"], updating=server.updating,
                             paused=max(0, round(server.paused_until - time.time())),
                             unbound={"running": bool(u and u.proc), "restarts": u.restarts if u else 0})
@@ -2575,7 +2733,7 @@ def make_web(server, password):
             elif self.path == "/api/devices":
                 return self.nonce is not None and take_devices(server, body["devices"])
             elif self.path == "/api/notify":
-                return set_notify(server, body["url"])
+                return set_notify(server, body["url"], body.get("lang", "en"))
             elif self.path == "/api/record":
                 return add_record(server, body["name"], body["target"])
             elif self.path == "/api/record/remove":

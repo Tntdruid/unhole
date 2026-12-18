@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.11 (2026-12-18)
+
+- Messages through the webhook when something has been wrong for a while, and when it is fixed: the other server stops
+  syncing, a list cannot be downloaded, the root servers do not answer, a certificate cannot be renewed, or Unbound had to be
+  restarted. The messages are in Danish when the web page is.
+- unhole checks once a day if there are newer packages for the image, such as Unbound and OpenSSL, or a newer Python. The
+  web page and a message say so.
+- Change the title in your Home Assistant automation to `{{ trigger.json.title }}`. See the README.
+
 ## 0.10 (2026-12-17)
 
 - New page: Live. It shows every query as it happens, and you can stop it, search, and show only what is blocked.

@@ -50,11 +50,14 @@ A page that stopped working can be found under **Queries**. Press **Allow** next
 The **Devices** page shows devices that asked for a name for the first time within the last 30 days. Phones can use a random
 address on each network, so a phone you know may appear as new. Devices on a VPN or behind another router are not shown.
 
-unhole can send a message when there is a new one. In Home Assistant, make this automation and change the end of
+unhole can send a message when there is a new one. It also tells you when something has been wrong for a while and when it
+is fixed again: the other server stops syncing, a list cannot be downloaded, the root servers do not answer, a certificate
+cannot be renewed, or Unbound had to be restarted. Once a day it checks if Alpine has newer packages, such as Unbound and
+OpenSSL, or if there is a newer Python, and tells you then too. In Home Assistant, make this automation and change the end of
 `webhook_id` to something nobody can guess:
 
 ```yaml
-alias: New device on the network
+alias: Message from unhole
 triggers:
   - trigger: webhook
     webhook_id: unhole-something-long
@@ -63,13 +66,15 @@ triggers:
 actions:
   - action: notify.notify
     data:
-      title: New device on the network
+      title: "{{ trigger.json.title }}"
       message: "{{ trigger.json.message }}"
 ```
 
 Then write `http://<Home Assistant>:8123/api/webhook/unhole-something-long` on the **Devices** page. A test is sent when you
 save. Home Assistant also says yes to an address it does not know, so check that the message arrives. On a new installation
 there are no messages for the first day, while unhole learns what you have.
+
+Updates come with a new version of the app. To get them sooner, press **Rebuild** on the page of the app.
 
 ## Names from OPNsense
 

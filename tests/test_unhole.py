@@ -4,9 +4,11 @@ import ast
 import asyncio
 import base64
 import functools
+import io
 import http.server
 import json
 import os
+import platform
 import re
 import shutil
 import socket
@@ -14,6 +16,7 @@ import ssl
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -1269,8 +1272,122 @@ class NewDevices(SyncTests):
         self.assertEqual(main.stats.first_seen(), {})
 
 
+    def test_older_main_server_and_unknown_fields(self):
+        main, second = self.pair()
+        export = main.sync.export
+        main.sync.export = lambda server: (lambda e: (e["config"].pop("notify_lang"), e["config"].update(later="x"), e)[2])(export(server))
+        self.assertTrue(second.sync.pull(second), second.sync.error)
+        self.assertNotIn("later", second.cfg.data)
+        self.assertEqual(second.policy.decide("ads.example", 1), "domain")
+
+
+class AlarmTests(NewDevices):
+    def test_problems_and_when_they_are_fixed(self):
+        url, got = self.hook()
+        main = self.node(notify=url, notify_lang="da")
+        main.unbound = unhole.Unbound("x")
+        alarms, now = main.alarms, time.time()
+        told = lambda: [(g["event"], g["title"], g["message"]) for g in got]
+        main.roots.error = unhole.RootCheck.SILENT
+        main.unbound.restarts = 1
+        alarms.check(main, now)
+        me = socket.gethostname()
+        self.assertEqual(told(), [("problem", "Problem", "Unbound på %s stoppede og blev startet igen" % me)])
+        alarms.check(main, now + 299)
+        self.assertEqual(len(got), 1, "et kort udfald er ikke værd at melde")
+        alarms.check(main, now + 301)
+        alarms.check(main, now + 400)
+        self.assertEqual(told()[1:], [("problem", "Problem", "%s kan ikke slå navne op: rodserverne svarer ikke" % me)])
+        main.roots.error = ""
+        alarms.check(main, now + 500)
+        self.assertEqual(told()[2:], [("fixed", "Løst", "%s kan ikke slå navne op: rodserverne svarer ikke" % me)],
+                         "en genstart er ikke noget, der bliver løst")
+        main.unbound.restarts = 2
+        alarms.check(main, now + 600)
+        self.assertEqual(len(got), 4)
+
+    def test_tries_again_when_home_assistant_is_away(self):
+        bad, _ = self.hook(500)
+        url, got = self.hook()
+        main = self.node(notify=bad, notify_lang="en")
+        main.gravity.info = {"lists": [{"url": "https://lists.example/x.txt", "status": "HTTP 404, using the old one"},
+                                       {"url": "https://ok.example/y.txt", "status": "unchanged"}], "time": 0}
+        main.alarms.check(main)
+        self.assertEqual(main.notify_error, "The webhook answered HTTP 500")
+        main.cfg.data["notify"] = url
+        main.alarms.check(main)
+        main.alarms.check(main)
+        self.assertEqual([g["message"] for g in got], ["Lists could not be downloaded: lists.example"])
+
+    def test_both_servers_watch_each_other(self):
+        url, got = self.hook()
+        main, second = self.pair()
+        main.cfg.data["notify"] = url
+        main.reload()
+        self.assertTrue(second.sync.pull(second))
+        main.sync.followers["127.0.0.1"] -= 301
+        main.alarms.check(main)
+        self.assertEqual([g["message"] for g in got], ["127.0.0.1 has stopped syncing from the main server"])
+        second.sync.error = "timed out"
+        second.alarms.check(second, time.time())
+        second.alarms.check(second, time.time() + 301)
+        self.assertEqual(got[-1]["message"], "%s cannot reach the main server: timed out" % socket.gethostname())
+
+    def test_test_message_in_the_language_of_the_page(self):
+        url, got = self.hook()
+        main = self.node()
+        self.assertEqual(self.post(main, "/api/notify", {"url": url, "lang": "da"})[0], 200)
+        self.assertEqual((got[0]["title"], got[0]["message"], main.cfg["notify_lang"]), ("Prøve", "Dette er en prøve fra unhole", "da"))
+
+
+class UpdateTests(unittest.TestCase):
+    def alpine(self, installed, index, python):
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        for path, text in ((("lib", "apk", "db", "installed"), installed), (("etc", "apk", "arch"), "x86_64\n"),
+                           (("etc", "apk", "repositories"), "# kommentar\nhttps://cdn.example/v3.25/main\n")):
+            os.makedirs(os.path.join(tmp.name, *path[:-1]), exist_ok=True)
+            with open(os.path.join(tmp.name, *path), "w", encoding="utf-8") as f:
+                f.write(text)
+        raw = io.BytesIO()
+        with tarfile.open(fileobj=raw, mode="w:gz") as tar:
+            data = index.encode()
+            info = tarfile.TarInfo("APKINDEX")
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+        updates, asked = unhole.Updates(tmp.name), []
+        def fetch(url):
+            asked.append(url)
+            if url.endswith("APKINDEX.tar.gz"):
+                return raw.getvalue()
+            return json.dumps({"latest": python}).encode()
+        updates.fetch = fetch
+        return updates, asked
+
+    def test_finds_newer_packages_and_python(self):
+        newer = "%d.%d.%d" % (sys.version_info[0], sys.version_info[1], sys.version_info[2] + 1)
+        updates, asked = self.alpine("P:unbound\nV:1.26.3-r0\nA:x86_64\n\nP:musl\nV:1.2.5-r9\n\nP:eget\nV:1\n",
+                                     "C:x\nP:unbound\nV:1.26.4-r0\n\nP:musl\nV:1.2.5-r9\n", newer)
+        self.assertTrue(updates.due() is False and updates.last > time.monotonic() - 86400, "først efter ti minutter")
+        updates.check()
+        self.assertEqual(updates.found, ["unbound 1.26.3-r0 → 1.26.4-r0", "Python %s → %s" % (platform.python_version(), newer)])
+        self.assertEqual(asked[0], "https://cdn.example/v3.25/main/x86_64/APKINDEX.tar.gz")
+
+    def test_nothing_new_and_errors(self):
+        updates, _ = self.alpine("P:unbound\nV:1.26.3-r0\n", "P:unbound\nV:1.26.3-r0\n", platform.python_version())
+        updates.check()
+        self.assertEqual((updates.found, updates.error), ([], ""))
+        updates.fetch = lambda url: b"ikke en tar-fil"
+        updates.check()
+        self.assertTrue(updates.error)
+        self.assertEqual(updates.found, [], "det gamle svar står, til der kommer et nyt")
+        self.assertFalse(unhole.Updates(os.path.join(ROOT, "findes-ikke")).due(), "kun i billedet")
+
+
 for name in [n for n in dir(SyncTests) if n.startswith("test_")]:
     setattr(NewDevices, name, None)
+for name in [n for n in dir(NewDevices) if n.startswith("test_")]:
+    setattr(AlarmTests, name, None)
 
 
 class LiveTests(Base):
@@ -1617,6 +1734,21 @@ class Danish(unittest.TestCase):
         used |= {x.strip() for x in re.findall(r">([^<>]*[A-Za-z][^<>]*)<", html)} | set(re.findall(r'(?:placeholder|aria-label)="([^"]+)"', html))
         self.assertEqual(sorted(used - set(self.words) - {"unhole", "Status", "Pause 5 min", "Regex", "Alias", "Unbound", "http://192.168.1.10:8123/api/webhook/…"}), [])
         for en, da in self.words.items():
+            self.assertEqual(sorted(re.findall(r"\{\d\}", en)), sorted(re.findall(r"\{\d\}", da)), en)
+
+    def test_every_message_to_the_phone(self):
+        with open(os.path.join(ROOT, "unhole.py"), encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        used = set()
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in ("notice", "add"):
+                arg = n.args[1 if n.func.id == "notice" else 2] if len(n.args) > (1 if n.func.id == "notice" else 2) else None
+                for c in ast.walk(arg) if arg else ():
+                    if isinstance(c, ast.Constant) and isinstance(c.value, str):
+                        used.add(c.value)
+        self.assertGreater(len(used), 10)
+        self.assertEqual(sorted(used - set(unhole.NOTICE_DA)), [])
+        for en, da in unhole.NOTICE_DA.items():
             self.assertEqual(sorted(re.findall(r"\{\d\}", en)), sorted(re.findall(r"\{\d\}", da)), en)
 
     def test_warning_about_dns(self):

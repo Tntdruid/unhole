@@ -129,11 +129,14 @@ Siden **Enheder** viser enheder, der har slået et navn op for første gang inde
 tilfældig adresse på hvert netværk, så en telefon, du kender, kan godt stå som ny. Enheder på VPN eller bag en anden router
 vises ikke.
 
-unhole kan sende en besked, når der kommer en ny. Lav denne automation i Home Assistant, og ret slutningen af `webhook_id`
+unhole kan sende en besked, når der kommer en ny. Den siger også til, når noget har været galt et stykke tid, og når det er
+i orden igen: den anden server holder op med at hente, en liste kan ikke hentes, rodserverne svarer ikke, et certifikat kan
+ikke fornyes, eller Unbound måtte genstartes. Én gang i døgnet tjekker den, om Alpine har nyere pakker, fx Unbound og
+OpenSSL, eller om der er en nyere Python, og siger det så også. Lav denne automation i Home Assistant, og ret slutningen af `webhook_id`
 til noget, ingen kan gætte:
 
 ```yaml
-alias: Ny enhed på netværket
+alias: Besked fra unhole
 triggers:
   - trigger: webhook
     webhook_id: unhole-noget-langt
@@ -142,13 +145,19 @@ triggers:
 actions:
   - action: notify.notify
     data:
-      title: Ny enhed på netværket
+      title: "{{ trigger.json.title }}"
       message: "{{ trigger.json.message }}"
 ```
 
 Skriv så `http://<Home Assistant>:8123/api/webhook/unhole-noget-langt` på siden **Enheder**. Der sendes en prøve, når du
 gemmer. Home Assistant siger også ja til en adresse, den ikke kender, så tjek, at beskeden kommer frem. På en ny installation
 er der ingen beskeder det første døgn, mens unhole lærer, hvad du har.
+
+Opdateringer kommer med en ny version af unhole, eller når du bygger den igen på hver server, én ad gangen:
+
+```bash
+docker compose build --pull && docker compose up -d
+```
 
 ## Lister
 
